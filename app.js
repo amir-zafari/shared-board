@@ -797,8 +797,8 @@
   setInterval(() => {
     if (people.size || mqUp || (peerOpen && isHost)) return;
     if (performance.now() - bootAt < 12000) return;
-    if (!peerOpen) setStatus('offline', 'به سرورهای اتصال دسترسی نیست — اینترنت یا فیلتر؟ VPN را امتحان کن');
-    else setStatus('connecting', 'دوستت پیدا شد ولی اتصال مستقیم برقرار نمی‌شود؛ از راه رله تلاش می‌کنم…');
+    if (!peerOpen) setStatus('offline', 'به هیچ سرور اتصالی دسترسی نیست — برای تست اتصال اینجا بزن');
+    else setStatus('connecting', 'اتصال مستقیم برقرار نمی‌شود و رله هم در دسترس نیست — برای تست اینجا بزن');
   }, 3000);
 
   function send(msg) {
@@ -875,33 +875,52 @@
   }
 
   // ------------------------- relay (MQTT over WebSocket) -------------------------
+  // Several free public brokers. We connect to every one we can reach and publish on all of
+  // them, so two devices only need ONE broker in common (duplicates are dropped by message id).
+  // The shiftr.io one listens on port 443, which mobile networks rarely block.
   const BROKERS = [
-    'wss://broker.emqx.io:8084/mqtt',
-    'wss://broker.hivemq.com:8884/mqtt',
-    'wss://test.mosquitto.org:8081',
+    { url: 'wss://public.cloud.shiftr.io', opts: { username: 'public', password: 'public' } },
+    { url: 'wss://broker.emqx.io:8084/mqtt' },
+    { url: 'wss://broker.hivemq.com:8884/mqtt' },
+    { url: 'wss://broker-cn.emqx.io:8084/mqtt' },
   ];
   const TOPIC = 'sharedboard/v1/' + room;
-  let mq = null;
+  // debug: ?brokers=0,2 uses only those brokers (to simulate a network that blocks the others)
+  const ONLY_BROKERS = ((location.search.match(/[?&]brokers=([\d,]+)/) || [])[1] || '').split(',').filter(Boolean).map(Number);
+  const relays = BROKERS
+    .filter((b, i) => !ONLY_BROKERS.length || ONLY_BROKERS.includes(i))
+    .map((b) => ({ b, c: null, up: false, tries: 0, timer: null }));
   let mqUp = false;
-  let brokerIdx = 0;
-  let mqTimer = null;
   let lastRelayCur = 0;
   let lastRelayDn = false;
 
+  function updateMqUp() {
+    mqUp = relays.some((r) => r.up);
+    refreshStatus();
+  }
+
+  function pub(r, msg) {
+    if (!r.up || !r.c) return;
+    try { r.c.publish(TOPIC, typeof msg === 'string' ? msg : JSON.stringify(msg), { qos: 0 }); } catch (_) { /* ignore */ }
+  }
+
   function relayPublish(msg) {
-    if (!mqUp || !mq) return;
+    if (!mqUp) return;
     if (msg.t === 'cur') {
       const now = performance.now();
       if (!msg.hide && msg.dn === lastRelayDn && now - lastRelayCur < 100) return;
       lastRelayCur = now;
       lastRelayDn = msg.dn;
     }
-    try { mq.publish(TOPIC, JSON.stringify(msg), { qos: 0 }); } catch (_) { /* ignore */ }
+    const s = JSON.stringify(msg);
+    for (const r of relays) pub(r, s);
   }
 
-  // send my strokes (in chunks, brokers limit message size); "to" = only for that person
-  function publishState(to, withPage) {
-    if (!mqUp || !mq) return;
+  // send my strokes (in chunks: brokers limit message size); "to" = only for that person;
+  // "only" = publish on that broker only (used right after it connects)
+  function publishState(to, withPage, only) {
+    const targets = relays.filter((r) => r.up && (!only || r === only));
+    if (!targets.length) return;
     const all = strokes.map(plain);
     if (!all.length && !(withPage && page !== DEFAULT_PAGE)) return;
     let chunk = [], size = 0;
@@ -909,44 +928,51 @@
       const msg = { t: 'sync', strokes: chunk, f: me, m: me + ':' + (++mseq) };
       if (to) msg.to = to;
       if (withPage && last) msg.page = page;
-      try { mq.publish(TOPIC, JSON.stringify(msg), { qos: 0 }); } catch (_) { /* ignore */ }
+      const s = JSON.stringify(msg);
+      for (const r of targets) pub(r, s);
       chunk = []; size = 0;
     };
-    for (const s of all) {
-      const len = JSON.stringify(s).length;
+    for (const st of all) {
+      const len = JSON.stringify(st).length;
       if (size + len > 100000 && chunk.length) out(false);
-      chunk.push(s);
+      chunk.push(st);
       size += len;
     }
     out(true);
   }
 
-  function startRelay() {
+  function retryRelay(r) {
+    r.tries++;
+    clearTimeout(r.timer);
+    r.timer = setTimeout(() => connectRelay(r), Math.min(30000, 2000 * r.tries));
+  }
+
+  function connectRelay(r) {
     if (typeof mqtt === 'undefined') return;
-    const url = BROKERS[brokerIdx % BROKERS.length];
+    clearTimeout(r.timer);
     let c;
     try {
-      c = mqtt.connect(url, {
+      c = mqtt.connect(r.b.url, Object.assign({
         clientId: 'sb_' + me + '_' + Math.random().toString(16).slice(2, 8),
         reconnectPeriod: 0,
-        connectTimeout: 8000,
+        connectTimeout: 10000,
         keepalive: 30,
         clean: true,
-      });
+      }, r.b.opts || {}));
     } catch (_) {
-      brokerIdx++;
-      mqTimer = setTimeout(startRelay, 2000);
+      retryRelay(r);
       return;
     }
-    mq = c;
+    r.c = c;
     c.on('connect', () => {
-      if (mq !== c) return;
-      mqUp = true;
+      if (r.c !== c) return;
+      r.up = true;
+      r.tries = 0;
       c.subscribe(TOPIC, { qos: 0 });
-      c.publish(TOPIC, JSON.stringify({ t: 'who', f: me, m: me + ':' + (++mseq) }), { qos: 0 });
-      publishState(null, false);   // like "hello": share what I already have
+      pub(r, { t: 'who', f: me, m: me + ':' + (++mseq) });
+      publishState(null, false, r);   // like "hello": share what I already have
+      updateMqUp();
       sendPresence();
-      refreshStatus();
     });
     c.on('message', (topic, payload) => {
       let msg;
@@ -954,19 +980,19 @@
       handle(msg, null);
     });
     const down = () => {
-      if (mq !== c) return;
-      mq = null;
-      mqUp = false;
+      if (r.c !== c) return;
+      r.c = null;
+      r.up = false;
       try { c.end(true); } catch (_) { /* ignore */ }
-      refreshStatus();
-      brokerIdx++;                 // try the next broker
-      clearTimeout(mqTimer);
-      mqTimer = setTimeout(startRelay, 2000);
+      updateMqUp();
+      retryRelay(r);
     };
     c.on('close', down);
     c.on('error', down);
     c.on('offline', down);
   }
+
+  function startRelay() { relays.forEach(connectRelay); }
 
   // ------------------------------ WebRTC ------------------------------
   function teardown() {
@@ -1138,6 +1164,12 @@
     send({ t: 'clear', pg: page });
   });
   $('saveBtn').addEventListener('click', save);
+
+  // when we cannot connect, tapping the status opens the connection test page
+  $('status').addEventListener('click', () => {
+    const st = $('status').dataset.state;
+    if (st === 'offline' || st === 'connecting') window.open('diag.html', '_blank');
+  });
 
   $('nameInput').value = myName;
   $('nameInput').addEventListener('input', (e) => {
