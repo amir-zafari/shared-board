@@ -18,13 +18,13 @@
 </head>
 <body>
   <h1>تست اتصال</h1>
-  <p>این صفحه بررسی می‌کند کدام سرورهای اتصال از روی این دستگاه و این اینترنت در دسترس هستند. حدود ۱۵ ثانیه صبر کن، بعد «کپی نتیجه» را بزن و نتیجه را بفرست.</p>
+  <p>این صفحه بررسی می‌کند کدام سرورهای اتصال از روی این دستگاه و این اینترنت در دسترس هستند. حدود ۳۰ ثانیه صبر کن، بعد «کپی نتیجه» را بزن و نتیجه را بفرست.</p>
   <ul id="list"></ul>
   <button id="copy" type="button">کپی نتیجه</button>
   <textarea id="out" readonly></textarea>
 
-  <script src="vendor/peerjs.min.js?v=9"></script>
-  <script src="vendor/mqtt.min.js?v=9"></script>
+  <script src="vendor/peerjs.min.js?v=10"></script>
+  <script src="vendor/mqtt.min.js?v=10"></script>
   <script>
   (() => {
     // same list as app.js (url + options); public demo brokers, the shiftr.io one is on port 443
@@ -33,9 +33,11 @@
       { url: 'wss://broker.emqx.io:8084/mqtt' },
       { url: 'wss://broker.hivemq.com:8884/mqtt' },
       { url: 'wss://broker-cn.emqx.io:8084/mqtt' },
+      { url: 'wss://broker.mqttdashboard.com:8884/mqtt' },
       { url: 'wss://mqtt.eclipseprojects.io/mqtt' },
-      { url: 'wss://test.mosquitto.org:8081' },
     ];
+    // other public WebSocket servers on port 443 (Nostr relays) - candidates for a faster relay
+    const NOSTR = ['wss://relay.damus.io', 'wss://nos.lol', 'wss://relay.primal.net', 'wss://nostr.mom', 'wss://relay.nostr.band', 'wss://offchain.pub'];
     const results = {};
     const list = document.getElementById('list');
     function row(name) {
@@ -79,25 +81,50 @@
       let finished = false;
       const end = (ok, note) => { if (!finished) { finished = true; done(ok, note); } };
       try {
-        const c = mqtt.connect(url, Object.assign({ clientId: 'diag_' + Math.random().toString(16).slice(2, 10), reconnectPeriod: 0, connectTimeout: 12000 }, b.opts || {}));
-        c.on('connect', () => { end(true, Math.round(performance.now() - t0) + 'ms'); c.end(true); });
+        const c = mqtt.connect(url, Object.assign({ clientId: 'diag_' + Math.random().toString(16).slice(2, 10), reconnectPeriod: 0, connectTimeout: 25000 }, b.opts || {}));
+        c.on('connect', () => {
+          // connected: now measure how long one message takes to go and come back (3 tries)
+          const conn = Math.round(performance.now() - t0);
+          const topic = 'sbdiag/' + Math.random().toString(16).slice(2, 10);
+          const rtts = [];
+          let sentAt = 0;
+          const ping = () => { sentAt = performance.now(); c.publish(topic, 'x'); };
+          c.subscribe(topic, () => ping());
+          c.on('message', () => {
+            rtts.push(Math.round(performance.now() - sentAt));
+            if (rtts.length < 3) ping();
+            else { end(true, 'اتصال ' + conn + 'ms، پیام ' + rtts.join('/') + 'ms'); c.end(true); }
+          });
+          setTimeout(() => { end(true, 'اتصال ' + conn + 'ms، پیام: ' + (rtts.join('/') || 'بی‌پاسخ')); c.end(true); }, 12000);
+        });
         c.on('error', (e) => { end(false, (e && e.message || 'error').slice(0, 40)); c.end(true); });
         c.on('close', () => end(false, 'closed'));
-        setTimeout(() => { end(false, 'timeout'); try { c.end(true); } catch (_) {} }, 13000);
+        setTimeout(() => { end(false, 'timeout'); try { c.end(true); } catch (_) {} }, 26000);
       } catch (e) { end(false, 'no lib'); }
     }
 
-    // 3) plain secure websocket on port 443 (is wss to abroad allowed at all?)
-    {
-      const done = row('wss://echo.websocket.org (WebSocket 443)');
-      let finished = false;
+    // 3) plain secure WebSockets on port 443 with a message round trip
+    function wsTest(name, url, request, isReply) {
+      const done = row(name);
+      const t0 = performance.now();
+      let finished = false, sentAt = 0, conn = 0;
       const end = (ok, note) => { if (!finished) { finished = true; done(ok, note); } };
       try {
-        const ws = new WebSocket('wss://echo.websocket.org');
-        ws.onopen = () => { end(true); ws.close(); };
+        const ws = new WebSocket(url);
+        ws.onopen = () => { conn = Math.round(performance.now() - t0); sentAt = performance.now(); ws.send(request); };
+        ws.onmessage = (ev) => {
+          if (!isReply(ev.data)) return;
+          end(true, 'اتصال ' + conn + 'ms، پیام ' + Math.round(performance.now() - sentAt) + 'ms');
+          ws.close();
+        };
         ws.onerror = () => end(false, 'error');
-        setTimeout(() => end(false, 'timeout'), 12000);
+        setTimeout(() => { end(false, conn ? 'وصل شد ولی پیام برنگشت' : 'timeout'); try { ws.close(); } catch (_) {} }, 20000);
       } catch (e) { end(false, 'error'); }
+    }
+    wsTest('wss://echo.websocket.org (WebSocket 443)', 'wss://echo.websocket.org', 'sb-ping', (d) => d === 'sb-ping');
+    for (const url of NOSTR) {
+      const sub = 's' + Math.random().toString(16).slice(2, 8);
+      wsTest(url + ' (Nostr)', url, JSON.stringify(['REQ', sub, { kinds: [20999], limit: 1 }]), (d) => typeof d === 'string' && d.includes('EOSE') && d.includes(sub));
     }
 
     document.getElementById('copy').addEventListener('click', async () => {

@@ -1032,7 +1032,7 @@
       c = mqtt.connect(r.b.url, Object.assign({
         clientId: 'sb_' + me + '_' + Math.random().toString(16).slice(2, 8),
         reconnectPeriod: 0,
-        connectTimeout: 10000,
+        connectTimeout: 25000,         // some mobile networks need ~10s just to open the connection
         keepalive: 30,
         clean: true,
       }, r.b.opts || {}));
