@@ -455,9 +455,11 @@
   let lastPos = [W / 2, H / 2];
   function sendCursor(p, hide, force) {
     const now = performance.now();
+    if (p) lastPos = p;
+    // while a pen stroke is being drawn the others follow it from the points themselves
+    if (!hide && !force && cur) return;
     if (!hide && !force && now - lastCursorSent < 40) return;
     lastCursorSent = now;
-    if (p) lastPos = p;
     const q = p || lastPos;
     send({ t: 'cur', o: me, n: myName, x: q[0] / W, y: q[1] / H, c: color, tl: tool, sz: size, dn: isDown, hide: !!hide });
   }
@@ -558,7 +560,8 @@
       cur.pts.push(q);
       pending.push(q);
     }
-    if (!flushTimer) flushTimer = setTimeout(flush, 30);
+    // over the relay send fewer, bigger batches (each message costs a round trip on mobile)
+    if (!flushTimer) flushTimer = setTimeout(flush, relayNeeded() ? 70 : 30);
   });
 
   function onUp(e) {
@@ -680,6 +683,16 @@
     p.el.classList.toggle('idle', p.hide);
     paintCursor(p);
     renderPeople();
+  }
+
+  // move someone's cursor along the stroke they are drawing (no separate cursor messages needed)
+  function followStroke(o, q) {
+    const p = people.get(o);
+    if (!p || !p.el || !q) return;
+    p.pos = [q[0] / W, q[1] / H];
+    p.moved = performance.now();
+    p.el.style.left = (p.pos[0] * 100) + '%';
+    p.el.style.top = (p.pos[1] * 100) + '%';
   }
 
   function onPresence(msg) {
@@ -814,9 +827,17 @@
 
   function broadcastCount() { refreshStatus(); }
 
-  function handle(msg, from) {
+  // via = 'rtc' (WebRTC) or the relay object the message came through
+  function handle(msg, from, via) {
     if (!msg || typeof msg !== 'object') return;
-    if (msg.f === me) return;                         // my own message coming back from the relay
+    if (msg.f === me) {                               // my own message coming back from the relay
+      if (msg.t === 'ping' && via && via !== 'rtc') {
+        const d = performance.now() - msg.k;
+        via.rtt = via.rtt ? via.rtt * 0.7 + d * 0.3 : d;
+      }
+      return;
+    }
+    notePath(msg.f, via);
     if (msg.to && msg.to !== me) return;              // addressed to somebody else
     if (msg.m) { if (seen.has(msg.m)) return; markSeen(msg.m); }
     switch (msg.t) {
@@ -840,6 +861,7 @@
           if (s.pg === page && onTop) drawSeg(s, s.pts[s.pts.length - 1], q);
           s.pts.push(q);
         }
+        followStroke(s.owner, s.pts[s.pts.length - 1]);
         if (s.pg === page && !onTop) scheduleRedraw();
         persist();
         break;
@@ -902,19 +924,74 @@
   function pub(r, msg) {
     if (!r.up || !r.c) return;
     try { r.c.publish(TOPIC, typeof msg === 'string' ? msg : JSON.stringify(msg), { qos: 0 }); } catch (_) { /* ignore */ }
+    r.sent = (r.sent || 0) + 1;
+  }
+  // for troubleshooting from the browser console: __sbRelays()
+  window.__sbRelays = () => relays.map((r) => ({ url: r.b.url, up: r.up, rtt: Math.round(r.rtt || 0), sent: r.sent || 0 }));
+
+  // ---- smart routing: for every person, remember how their messages reach us ----
+  // paths: sender id -> { rtc: last time seen over WebRTC, relays: Map(relay -> last time seen) }
+  const paths = new Map();
+  function notePath(f, via) {
+    if (!f || !via) return;
+    let p = paths.get(f);
+    if (!p) { p = { rtc: 0, relays: new Map() }; paths.set(f, p); }
+    if (via === 'rtc') p.rtc = performance.now();
+    else p.relays.set(via, performance.now());
+  }
+
+  // which brokers to publish drawing data on: for each person who is NOT reachable over
+  // WebRTC, the fastest broker on which we recently heard them. Nobody known -> all brokers.
+  function relayTargets() {
+    const up = relays.filter((r) => r.up);
+    if (!people.size) return up;
+    const now = performance.now();
+    const set = new Set();
+    for (const id of people.keys()) {
+      const p = paths.get(id);
+      if (p && now - p.rtc < 8000) continue;            // direct link works for this person
+      let best = null;
+      if (p) {
+        for (const [r, t] of p.relays) {
+          if (r.up && now - t < 12000 && (!best || (r.rtt || 9e9) < (best.rtt || 9e9))) best = r;
+        }
+      }
+      if (!best) return up;                              // not sure how to reach them: use all
+      set.add(best);
+    }
+    return [...set];
+  }
+
+  // does anybody depend on the (slower) relay right now?
+  function relayNeeded() {
+    if (!mqUp || !people.size) return false;
+    const now = performance.now();
+    for (const id of people.keys()) {
+      const p = paths.get(id);
+      if (!p || now - p.rtc >= 8000) return true;
+    }
+    return false;
   }
 
   function relayPublish(msg) {
     if (!mqUp) return;
+    // presence goes everywhere so people on any broker can find us
+    const targets = (msg.t === 'pres' || msg.t === 'who') ? relays.filter((r) => r.up) : relayTargets();
+    if (!targets.length) return;
     if (msg.t === 'cur') {
       const now = performance.now();
-      if (!msg.hide && msg.dn === lastRelayDn && now - lastRelayCur < 100) return;
+      if (!msg.hide && msg.dn === lastRelayDn && now - lastRelayCur < 150) return;
       lastRelayCur = now;
       lastRelayDn = msg.dn;
     }
     const s = JSON.stringify(msg);
-    for (const r of relays) pub(r, s);
+    for (const r of targets) pub(r, s);
   }
+
+  // measure each broker's round trip with a tiny message we receive back ourselves
+  setInterval(() => {
+    for (const r of relays) if (r.up) pub(r, { t: 'ping', f: me, k: performance.now() });
+  }, 5000);
 
   // send my strokes (in chunks: brokers limit message size); "to" = only for that person;
   // "only" = publish on that broker only (used right after it connects)
@@ -977,7 +1054,7 @@
     c.on('message', (topic, payload) => {
       let msg;
       try { msg = JSON.parse(payload.toString()); } catch (_) { return; }
-      handle(msg, null);
+      handle(msg, null, r);
     });
     const down = () => {
       if (r.c !== c) return;
@@ -1036,7 +1113,7 @@
         broadcastCount();
         sendPresence();
       });
-      c.on('data', (m) => handle(m, c));
+      c.on('data', (m) => handle(m, c, 'rtc'));
       c.on('close', () => { guests.delete(c); broadcastCount(); });
       c.on('error', () => { guests.delete(c); broadcastCount(); });
     });
@@ -1081,7 +1158,7 @@
         c.send({ t: 'hello', strokes: strokes.map(plain) });
         sendPresence();
       });
-      c.on('data', (m) => handle(m, null));
+      c.on('data', (m) => handle(m, null, 'rtc'));
       c.on('close', () => { if (peer === p) restart(); });
       c.on('error', () => { if (peer === p) giveUp(); });
     });
