@@ -66,13 +66,32 @@
   let page = DEFAULT_PAGE;     // current coloring page ("blank" = empty board)
 
   function plain(s) {
-    return { id: s.id, owner: s.owner, color: s.color, size: s.size, erase: !!s.erase, fill: !!s.fill, pg: s.pg, pts: s.pts };
+    return { id: s.id, owner: s.owner, color: s.color, size: s.size, erase: !!s.erase, fill: !!s.fill, pg: s.pg, ts: s.ts || 0, pts: s.pts };
   }
 
+  // Every stroke carries a logical timestamp; all peers keep strokes sorted by (ts, id)
+  // so everybody renders the same picture whatever order the messages arrived in.
+  let maxTs = 0;
+  function nextTs() { maxTs = Math.max(Date.now(), maxTs + 1); return maxTs; }
+  const cmpStroke = (a, b) => (a.ts - b.ts) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+  // returns true when the stroke ended up last (so it can be drawn on top incrementally)
   function addStroke(s) {
-    strokes.push(s);
+    s.ts = s.ts || 0;
+    if (s.ts > maxTs) maxTs = s.ts;
+    let i = strokes.length;
+    while (i > 0 && cmpStroke(strokes[i - 1], s) > 0) i--;
+    strokes.splice(i, 0, s);
     byId.set(s.id, s);
     persist();
+    return i === strokes.length - 1;
+  }
+
+  let redrawQueued = false;
+  function scheduleRedraw() {
+    if (redrawQueued) return;
+    redrawQueued = true;
+    requestAnimationFrame(() => { redrawQueued = false; redraw(); });
   }
 
   // ---------------------- save in this browser ----------------------
@@ -88,7 +107,7 @@
     try {
       const d = JSON.parse(localStorage.getItem(STORE) || 'null');
       if (!d) return;
-      for (const s of d.strokes || []) if (!byId.has(s.id)) { strokes.push(plain(s)); byId.set(s.id, strokes[strokes.length - 1]); }
+      for (const s of d.strokes || []) if (!byId.has(s.id)) addStroke(plain(s));
       if (d.page && Pages.has(d.page)) page = d.page;
     } catch (_) { /* ignore */ }
   }
@@ -339,7 +358,7 @@
   }
 
   function doFill(p) {
-    const s = { id: me + '-' + (++seq), owner: me, color, size: 0, erase: false, fill: true, pg: page, pts: [p] };
+    const s = { id: me + '-' + (++seq), owner: me, color, size: 0, erase: false, fill: true, pg: page, ts: nextTs(), pts: [p] };
     s._fill = computeFill(s);
     if (!s._fill) { toast('اینجا خط است؛ داخل یکی از قسمت‌ها بزن'); return; }
     addStroke(s);
@@ -370,7 +389,7 @@
     sendCursor(p, false, true);
     renderPeople();
     if (tool === 'fill') { fillPending = { p, x: e.clientX, y: e.clientY }; return; }
-    cur = { id: me + '-' + (++seq), owner: me, color, size, erase: tool === 'eraser', fill: false, pg: page, pts: [p] };
+    cur = { id: me + '-' + (++seq), owner: me, color, size, erase: tool === 'eraser', fill: false, pg: page, ts: nextTs(), pts: [p] };
     addStroke(cur);
     drawDot(cur, p);
     send({ t: 'begin', s: plain(cur) });
@@ -643,9 +662,11 @@
       case 'begin': {
         if (!byId.has(msg.s.id)) {
           const s = plain(msg.s);
-          addStroke(s);
+          const onTop = addStroke(s);
           if (s.pg === page) {
-            if (s.fill) { if (drawFill(s)) ripple(s.pts[0][0], s.pts[0][1], s.color); } else drawDot(s, s.pts[0]);
+            if (s.fill && drawFill(s)) ripple(s.pts[0][0], s.pts[0][1], s.color);
+            if (!onTop) scheduleRedraw();           // arrived "in the past": re-render in the agreed order
+            else if (!s.fill) drawDot(s, s.pts[0]);
           }
         }
         break;
@@ -653,10 +674,12 @@
       case 'pts': {
         const s = byId.get(msg.id);
         if (!s) break;
+        const onTop = strokes[strokes.length - 1] === s;
         for (const q of msg.pts) {
-          if (s.pg === page) drawSeg(s, s.pts[s.pts.length - 1], q);
+          if (s.pg === page && onTop) drawSeg(s, s.pts[s.pts.length - 1], q);
           s.pts.push(q);
         }
+        if (s.pg === page && !onTop) scheduleRedraw();
         persist();
         break;
       }
