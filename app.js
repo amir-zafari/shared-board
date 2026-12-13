@@ -66,7 +66,9 @@
   let page = DEFAULT_PAGE;     // current coloring page ("blank" = empty board)
 
   function plain(s) {
-    return { id: s.id, owner: s.owner, color: s.color, size: s.size, erase: !!s.erase, fill: !!s.fill, pg: s.pg, ts: s.ts || 0, pts: s.pts };
+    const o = { id: s.id, owner: s.owner, color: s.color, size: s.size, erase: !!s.erase, fill: !!s.fill, pg: s.pg, ts: s.ts || 0, pts: s.pts };
+    if (s.runs) o.runs = s.runs;
+    return o;
   }
 
   // Every stroke carries a logical timestamp; all peers keep strokes sorted by (ts, id)
@@ -141,7 +143,8 @@
     const n = m ? parseInt(m[1], 16) : 0;
     return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
   }
-  function computeFill(s) {
+  // old method (only the picture's lines count as walls) - kept for strokes saved by older versions
+  function computeFillLegacy(s) {
     const barrier = Pages.get(s.pg).barrier;
     let sx = clamp(s.pts[0][0], 0, W - 1), sy = clamp(s.pts[0][1], 0, H - 1);
     let found = false;
@@ -209,8 +212,131 @@
     tctx.putImageData(img, 0, 0);
     return { x: bx, y: by, canvas: tmp };
   }
+  // ---- paint-bucket: the region is every connected pixel that looks like the clicked one.
+  // Walls = the coloring page's lines AND anything drawn with the pen that has a different colour.
+  // The result is sent to the others as run-lengths, so every peer paints exactly the same pixels.
+  function computeRegion(px, py, pg) {
+    const barrier = Pages.get(pg).barrier;
+    const d = ctx.getImageData(0, 0, W, H).data;
+    let sx = clamp(px, 0, W - 1), sy = clamp(py, 0, H - 1);
+    let found = false;
+    search: for (let r = 0; r <= 4; r++) {
+      for (let dy = -r; dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          const x = sx + dx, y = sy + dy;
+          if (x < 0 || y < 0 || x >= W || y >= H) continue;
+          if (!barrier[y * W + x]) { sx = x; sy = y; found = true; break search; }
+        }
+      }
+    }
+    if (!found) return null;
+
+    // colour of a pixel as seen on the white page
+    const si = (sy * W + sx) * 4, sa = d[si + 3], sk = 255 - sa;
+    const br = (d[si] * sa + 255 * sk) / 255, bg = (d[si + 1] * sa + 255 * sk) / 255, bb = (d[si + 2] * sa + 255 * sk) / 255;
+    const TOL = 60;
+    const similar = (j) => {
+      const i = j * 4, a = d[i + 3];
+      let r, g, b;
+      if (a === 255) { r = d[i]; g = d[i + 1]; b = d[i + 2]; }
+      else if (a === 0) { r = 255; g = 255; b = 255; }
+      else { const k = 255 - a; r = (d[i] * a + 255 * k) / 255; g = (d[i + 1] * a + 255 * k) / 255; b = (d[i + 2] * a + 255 * k) / 255; }
+      return Math.abs(r - br) <= TOL && Math.abs(g - bg) <= TOL && Math.abs(b - bb) <= TOL;
+    };
+
+    const region = new Uint8Array(W * H);
+    const free = (j) => !barrier[j] && !region[j] && similar(j);
+    const stack = [sx, sy];
+    let minX = W, maxX = 0, minY = H, maxY = 0;
+    while (stack.length) {
+      const y = stack.pop(), x = stack.pop();
+      const row = y * W;
+      if (!free(row + x)) continue;
+      let l = x; while (l > 0 && free(row + l - 1)) l--;
+      let r = x; while (r < W - 1 && free(row + r + 1)) r++;
+      for (let i = l; i <= r; i++) region[row + i] = 1;
+      if (l < minX) minX = l; if (r > maxX) maxX = r;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      for (const ny of [y - 1, y + 1]) {
+        if (ny < 0 || ny >= H) continue;
+        const nrow = ny * W;
+        let span = false;
+        for (let i = l; i <= r; i++) {
+          const f = free(nrow + i);
+          if (f && !span) { stack.push(i, ny); span = true; } else if (!f) span = false;
+        }
+      }
+    }
+
+    // run-length encode: [firstRow, rowCount, (runsInRow, x0, len, x0, len...) per row]
+    const runs = [minY, maxY - minY + 1];
+    for (let y = minY; y <= maxY; y++) {
+      const row = y * W, rr = [];
+      let x = minX;
+      while (x <= maxX) {
+        if (region[row + x]) {
+          let e = x; while (e < maxX && region[row + e + 1]) e++;
+          rr.push(x, e - x + 1); x = e + 1;
+        } else x++;
+      }
+      runs.push(rr.length / 2);
+      for (let k = 0; k < rr.length; k++) runs.push(rr[k]);
+    }
+    return runs;
+  }
+
+  function fillFromRuns(s) {
+    const runs = s.runs, y0 = runs[0], rows = runs[1];
+    let minX = W, maxX = 0, p = 2;
+    for (let r = 0; r < rows; r++) {
+      const n = runs[p++];
+      for (let k = 0; k < n; k++) {
+        const x = runs[p++], len = runs[p++];
+        if (x < minX) minX = x;
+        if (x + len - 1 > maxX) maxX = x + len - 1;
+      }
+    }
+    if (minX > maxX) return null;
+    const pad = 2;
+    const bx = Math.max(0, minX - pad), by = Math.max(0, y0 - pad);
+    const bw = Math.min(W - 1, maxX + pad) - bx + 1, bh = Math.min(H - 1, y0 + rows - 1 + pad) - by + 1;
+    const a = new Uint8Array(bw * bh);
+    p = 2;
+    for (let r = 0; r < rows; r++) {
+      const base = (y0 + r - by) * bw - bx, n = runs[p++];
+      for (let k = 0; k < n; k++) {
+        const x = runs[p++], len = runs[p++];
+        for (let i = 0; i < len; i++) a[base + x + i] = 1;
+      }
+    }
+    // grow by 1px so the colour reaches the anti-aliased edge of the wall
+    const b = new Uint8Array(bw * bh);
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        const j = y * bw + x;
+        if (a[j] || (x > 0 && a[j - 1]) || (x < bw - 1 && a[j + 1])) b[j] = 1;
+      }
+    }
+    const tmp = document.createElement('canvas');
+    tmp.width = bw; tmp.height = bh;
+    const tctx = tmp.getContext('2d');
+    const img = tctx.createImageData(bw, bh);
+    const [cr, cg, cb] = hexToRgb(s.color);
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        const j = y * bw + x;
+        if (b[j] || (y > 0 && b[j - bw]) || (y < bh - 1 && b[j + bw])) {
+          const i = j * 4;
+          img.data[i] = cr; img.data[i + 1] = cg; img.data[i + 2] = cb; img.data[i + 3] = 255;
+        }
+      }
+    }
+    tctx.putImageData(img, 0, 0);
+    return { x: bx, y: by, canvas: tmp };
+  }
+
   function drawFill(s) {
-    if (!s._fill) s._fill = computeFill(s) || { x: 0, y: 0, canvas: null };
+    if (!s._fill) s._fill = (s.runs ? fillFromRuns(s) : computeFillLegacy(s)) || { x: 0, y: 0, canvas: null };
     if (!s._fill.canvas) return false;
     ctx.save();
     ctx.globalCompositeOperation = 'source-over';
@@ -359,7 +485,8 @@
 
   function doFill(p) {
     const s = { id: me + '-' + (++seq), owner: me, color, size: 0, erase: false, fill: true, pg: page, ts: nextTs(), pts: [p] };
-    s._fill = computeFill(s);
+    s.runs = computeRegion(p[0], p[1], page);
+    s._fill = s.runs ? fillFromRuns(s) : null;
     if (!s._fill) { toast('اینجا خط است؛ داخل یکی از قسمت‌ها بزن'); return; }
     addStroke(s);
     drawFill(s);
