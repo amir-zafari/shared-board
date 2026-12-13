@@ -700,7 +700,8 @@
 
   let peopleSig = '';
   function renderPeople() {
-    const list = [['me', { name: myName, color, tool, down: isDown, me: true }]];
+    refreshStatus();
+    const list =[['me', { name: myName, color, tool, down: isDown, me: true }]];
     for (const [o, p] of people) list.push([o, p]);
     const sig = list.map(([o, p]) => o + p.name + p.color + p.tool + (p.down ? 1 : 0)).join('|');
     if (sig === peopleSig) return;
@@ -750,13 +751,28 @@
   }, 2000);
 
   // ----------------------------- network -----------------------------
+  // Two transports run side by side; every message carries an id and is applied only once:
+  //  1) WebRTC through PeerJS: direct and fast, but often blocked on mobile data / strict NATs.
+  //  2) A relay over MQTT-over-WebSocket (free public brokers): works almost everywhere.
+  // Add ?relay to the address (before the #) to test with the relay only.
+  const RELAY_ONLY = /[?&]relay\b/.test(location.search);
   let peer = null;
+  let peerOpen = false;
   let isHost = false;
   let hostConn = null;               // guest -> host connection
   const guests = new Set();          // host: open guest connections
-  let online = 1;
   let restartTimer = null;
   let failures = 0;                  // consecutive failed attempts to reach the host
+  const bootAt = performance.now();
+
+  let mseq = 0;
+  const seen = new Set();
+  const seenQ = [];
+  function markSeen(m) {
+    seen.add(m);
+    seenQ.push(m);
+    if (seenQ.length > 5000) seen.delete(seenQ.shift());
+  }
 
   function setStatus(state, text) {
     $('status').dataset.state = state;
@@ -764,27 +780,45 @@
   }
 
   function refreshStatus() {
-    if (!peer) return;
-    if (online > 1) setStatus('online', online + ' نفر متصل');
-    else setStatus('waiting', 'منتظر نفر دوم — لینک را برایش بفرست');
+    const n = 1 + people.size;
+    if (n > 1) { setStatus('online', n + ' نفر متصل'); return; }
+    if (mqUp || (peerOpen && (isHost || (hostConn && hostConn.open)))) {
+      setStatus('waiting', 'منتظر نفر دوم — لینک را برایش بفرست');
+    }
   }
 
+  // status coming from the WebRTC side only matters when nothing else is working
+  function netStatus(state, text) {
+    if (people.size || mqUp) { refreshStatus(); return; }
+    setStatus(state, text);
+  }
+
+  // explain what is wrong when we stay disconnected for a while
+  setInterval(() => {
+    if (people.size || mqUp || (peerOpen && isHost)) return;
+    if (performance.now() - bootAt < 12000) return;
+    if (!peerOpen) setStatus('offline', 'به سرورهای اتصال دسترسی نیست — اینترنت یا فیلتر؟ VPN را امتحان کن');
+    else setStatus('connecting', 'دوستت پیدا شد ولی اتصال مستقیم برقرار نمی‌شود؛ از راه رله تلاش می‌کنم…');
+  }, 3000);
+
   function send(msg) {
+    msg.f = me;
+    msg.m = me + ':' + (++mseq);
     if (isHost) {
       for (const c of guests) if (c.open) c.send(msg);
     } else if (hostConn && hostConn.open) {
       hostConn.send(msg);
     }
+    relayPublish(msg);
   }
 
-  function broadcastCount() {
-    online = guests.size + 1;
-    for (const c of guests) if (c.open) c.send({ t: 'count', n: online });
-    refreshStatus();
-  }
+  function broadcastCount() { refreshStatus(); }
 
   function handle(msg, from) {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.f === me) return;                         // my own message coming back from the relay
+    if (msg.to && msg.to !== me) return;              // addressed to somebody else
+    if (msg.m) { if (seen.has(msg.m)) return; markSeen(msg.m); }
     switch (msg.t) {
       case 'begin': {
         if (!byId.has(msg.s.id)) {
@@ -800,7 +834,7 @@
       }
       case 'pts': {
         const s = byId.get(msg.id);
-        if (!s) break;
+        if (!s) { if (msg.m) seen.delete(msg.m); break; } // its stroke has not arrived yet: accept a later copy
         const onTop = strokes[strokes.length - 1] === s;
         for (const q of msg.pts) {
           if (s.pg === page && onTop) drawSeg(s, s.pts[s.pts.length - 1], q);
@@ -815,13 +849,16 @@
       case 'page': if (msg.id !== page) setPage(msg.id, false); break;
       case 'cur': showCursor(msg); break;
       case 'pres': onPresence(msg); break;
-      case 'count': online = msg.n; refreshStatus(); break;
       case 'sync':
         mergeStrokes(msg.strokes);
         if (msg.page && msg.page !== page) setPage(msg.page, false);
         break;
+      case 'who':
+        // somebody joined through the relay: send them what we have
+        setTimeout(() => publishState(msg.f, true), 150 + Math.random() * 700);
+        return;
       case 'hello': {
-        // a guest (re)joined and tells us what it has drawn so far
+        // a guest (re)joined over WebRTC and tells us what it has drawn so far
         if (isHost) {
           mergeStrokes(msg.strokes);
           const all = strokes.map(plain);
@@ -832,31 +869,126 @@
       default: return;
     }
     // host relays everything a guest sends to the other guests
-    if (isHost && from && msg.t !== 'count' && msg.t !== 'sync') {
+    if (isHost && from && msg.t !== 'sync') {
       for (const c of guests) if (c !== from && c.open) c.send(msg);
     }
   }
 
+  // ------------------------- relay (MQTT over WebSocket) -------------------------
+  const BROKERS = [
+    'wss://broker.emqx.io:8084/mqtt',
+    'wss://broker.hivemq.com:8884/mqtt',
+    'wss://test.mosquitto.org:8081',
+  ];
+  const TOPIC = 'sharedboard/v1/' + room;
+  let mq = null;
+  let mqUp = false;
+  let brokerIdx = 0;
+  let mqTimer = null;
+  let lastRelayCur = 0;
+  let lastRelayDn = false;
+
+  function relayPublish(msg) {
+    if (!mqUp || !mq) return;
+    if (msg.t === 'cur') {
+      const now = performance.now();
+      if (!msg.hide && msg.dn === lastRelayDn && now - lastRelayCur < 100) return;
+      lastRelayCur = now;
+      lastRelayDn = msg.dn;
+    }
+    try { mq.publish(TOPIC, JSON.stringify(msg), { qos: 0 }); } catch (_) { /* ignore */ }
+  }
+
+  // send my strokes (in chunks, brokers limit message size); "to" = only for that person
+  function publishState(to, withPage) {
+    if (!mqUp || !mq) return;
+    const all = strokes.map(plain);
+    if (!all.length && !(withPage && page !== DEFAULT_PAGE)) return;
+    let chunk = [], size = 0;
+    const out = (last) => {
+      const msg = { t: 'sync', strokes: chunk, f: me, m: me + ':' + (++mseq) };
+      if (to) msg.to = to;
+      if (withPage && last) msg.page = page;
+      try { mq.publish(TOPIC, JSON.stringify(msg), { qos: 0 }); } catch (_) { /* ignore */ }
+      chunk = []; size = 0;
+    };
+    for (const s of all) {
+      const len = JSON.stringify(s).length;
+      if (size + len > 100000 && chunk.length) out(false);
+      chunk.push(s);
+      size += len;
+    }
+    out(true);
+  }
+
+  function startRelay() {
+    if (typeof mqtt === 'undefined') return;
+    const url = BROKERS[brokerIdx % BROKERS.length];
+    let c;
+    try {
+      c = mqtt.connect(url, {
+        clientId: 'sb_' + me + '_' + Math.random().toString(16).slice(2, 8),
+        reconnectPeriod: 0,
+        connectTimeout: 8000,
+        keepalive: 30,
+        clean: true,
+      });
+    } catch (_) {
+      brokerIdx++;
+      mqTimer = setTimeout(startRelay, 2000);
+      return;
+    }
+    mq = c;
+    c.on('connect', () => {
+      if (mq !== c) return;
+      mqUp = true;
+      c.subscribe(TOPIC, { qos: 0 });
+      c.publish(TOPIC, JSON.stringify({ t: 'who', f: me, m: me + ':' + (++mseq) }), { qos: 0 });
+      publishState(null, false);   // like "hello": share what I already have
+      sendPresence();
+      refreshStatus();
+    });
+    c.on('message', (topic, payload) => {
+      let msg;
+      try { msg = JSON.parse(payload.toString()); } catch (_) { return; }
+      handle(msg, null);
+    });
+    const down = () => {
+      if (mq !== c) return;
+      mq = null;
+      mqUp = false;
+      try { c.end(true); } catch (_) { /* ignore */ }
+      refreshStatus();
+      brokerIdx++;                 // try the next broker
+      clearTimeout(mqTimer);
+      mqTimer = setTimeout(startRelay, 2000);
+    };
+    c.on('close', down);
+    c.on('error', down);
+    c.on('offline', down);
+  }
+
+  // ------------------------------ WebRTC ------------------------------
   function teardown() {
     clearTimeout(restartTimer);
     restartTimer = null;
     if (peer) { try { peer.destroy(); } catch (_) { /* ignore */ } }
     peer = null;
+    peerOpen = false;
     hostConn = null;
     guests.clear();
     isHost = false;
-    online = 1;
   }
 
   function restart(delay) {
     teardown();
-    setStatus('connecting', failures > 1 ? 'دوباره تلاش می‌کنم برای وصل شدن…' : 'در حال اتصال مجدد…');
+    netStatus('connecting', failures > 1 ? 'دوباره تلاش می‌کنم برای وصل شدن…' : 'در حال اتصال مجدد…');
     restartTimer = setTimeout(start, delay != null ? delay : 800 + Math.random() * 1500);
   }
 
   function start() {
     teardown();
-    setStatus('connecting', 'در حال اتصال…');
+    netStatus('connecting', 'در حال اتصال…');
     becomeHost();
   }
 
@@ -866,8 +998,8 @@
 
     p.on('open', () => {
       isHost = true;
+      peerOpen = true;
       failures = 0;
-      online = 1;
       refreshStatus();
     });
 
@@ -901,16 +1033,16 @@
     const p = new Peer({ config: ICE });
     peer = p;
     let timeout = null;
-    setStatus('connecting', 'در حال وصل شدن به دوستت…');
+    netStatus('connecting', 'در حال وصل شدن به دوستت…');
 
     const giveUp = () => {
       if (peer !== p) return;
       failures++;
-      if (failures >= 2) setStatus('offline', 'وصل نمی‌شود؛ اینترنت/فیلتر یا VPN را چک کنید — نقاشی‌ها در مرورگر ذخیره می‌ماند');
-      restart(failures >= 2 ? 4000 : undefined);
+      restart(failures >= 2 ? 6000 : undefined);
     };
 
     p.on('open', () => {
+      peerOpen = true;
       const c = p.connect(PREFIX + room, { reliable: true });
       hostConn = c;
       timeout = setTimeout(() => { if (!c.open) giveUp(); }, 15000);
@@ -919,7 +1051,6 @@
         clearTimeout(timeout);
         failures = 0;
         isHost = false;
-        online = 2;
         refreshStatus();
         c.send({ t: 'hello', strokes: strokes.map(plain) });
         sendPresence();
@@ -945,7 +1076,6 @@
   function fatal(err) {
     console.warn('peer error', err);
     failures++;
-    setStatus('offline', 'اتصال به سرور برقرار نشد — دوباره تلاش می‌کنم…');
     restart(3000);
   }
 
@@ -1092,9 +1222,11 @@
   }
   paintArt();
   redraw();
-  if (typeof Peer === 'undefined') {
+  if (typeof Peer === 'undefined' && typeof mqtt === 'undefined') {
     setStatus('offline', 'کتابخانهٔ اتصال بارگذاری نشد (اینترنت؟)');
   } else {
-    start();
+    setStatus('connecting', 'در حال اتصال…');
+    if (!RELAY_ONLY && typeof Peer !== 'undefined') start();
+    startRelay();
   }
 })();
