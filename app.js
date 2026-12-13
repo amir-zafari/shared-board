@@ -64,6 +64,15 @@
   const strokes = [];          // ordered list of all strokes (every page)
   const byId = new Map();
   let page = DEFAULT_PAGE;     // current coloring page ("blank" = empty board)
+  // ids of strokes removed by undo/clear, so a late sync never brings them back
+  const deleted = new Set();
+  const deletedQ = [];
+  function tombstone(id) {
+    if (deleted.has(id)) return;
+    deleted.add(id);
+    deletedQ.push(id);
+    if (deletedQ.length > 3000) deleted.delete(deletedQ.shift());
+  }
 
   function plain(s) {
     const o = { id: s.id, owner: s.owner, color: s.color, size: s.size, erase: !!s.erase, fill: !!s.fill, pg: s.pg, ts: s.ts || 0, pts: s.pts };
@@ -101,21 +110,26 @@
   let persistTimer = null;
   function persist() {
     clearTimeout(persistTimer);
-    persistTimer = setTimeout(() => {
-      try { localStorage.setItem(STORE, JSON.stringify({ page, strokes: strokes.map(plain) })); } catch (_) { /* quota / private mode */ }
-    }, 500);
+    persistTimer = setTimeout(saveNow, 1500);   // not too often: big drawings are slow to serialise on phones
+  }
+  // debug: ?nostore makes a tab behave like a separate device (no shared browser storage)
+  const NO_STORE = /[?&]nostore\b/.test(location.search);
+  function saveNow() {
+    if (NO_STORE) return;
+    try { localStorage.setItem(STORE, JSON.stringify({ page, strokes: strokes.map(plain), del: deletedQ.slice(-1000) })); } catch (_) { /* quota / private mode */ }
   }
   function restore() {
+    if (NO_STORE) return;
     try {
       const d = JSON.parse(localStorage.getItem(STORE) || 'null');
       if (!d) return;
-      for (const s of d.strokes || []) if (!byId.has(s.id)) addStroke(plain(s));
+      for (const id of d.del || []) tombstone(id);
+      for (const s of d.strokes || []) if (!byId.has(s.id) && !deleted.has(s.id)) addStroke(plain(s));
       if (d.page && Pages.has(d.page)) page = d.page;
     } catch (_) { /* ignore */ }
   }
-  window.addEventListener('pagehide', () => {
-    try { localStorage.setItem(STORE, JSON.stringify({ page, strokes: strokes.map(plain) })); } catch (_) { /* ignore */ }
-  });
+  window.addEventListener('pagehide', saveNow);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveNow(); });
 
   // --------------------------- drawing ---------------------------
   function setupCtx(s) {
@@ -377,14 +391,46 @@
     if (broadcast) send({ t: 'page', id });
   }
 
-  // merge strokes we do not have yet; returns true if anything changed
+  // merge strokes we do not have yet (or have only partly); returns true if anything changed
   function mergeStrokes(list) {
     let changed = false;
     for (const s of list || []) {
-      if (!byId.has(s.id)) { addStroke(plain(s)); changed = true; }
+      if (deleted.has(s.id)) continue;
+      const mine = byId.get(s.id);
+      if (!mine) { addStroke(plain(s)); changed = true; }
+      else if (s.pts && s.pts.length > mine.pts.length) {
+        // some of its points were lost on the way: take the complete version
+        mine.pts = s.pts;
+        changed = true;
+      }
     }
-    if (changed) redraw();
+    if (changed) { redraw(); persist(); }
     return changed;
+  }
+
+  // compact list of what I have: "id,points;id,points;..."
+  function digest() { return strokes.map((s) => s.id + ',' + s.pts.length).join(';'); }
+  function parseDigest(d) {
+    const m = new Map();
+    if (typeof d === 'string' && d) {
+      for (const part of d.split(';')) {
+        const i = part.lastIndexOf(',');
+        if (i > 0) m.set(part.slice(0, i), +part.slice(i + 1));
+      }
+    }
+    return m;
+  }
+  function digestHash() {
+    const d = digest();
+    let h = 2166136261;
+    for (let i = 0; i < d.length; i++) { h ^= d.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return (h >>> 0).toString(36) + ':' + strokes.length;
+  }
+  function applyDeleted(list) {
+    for (const id of list || []) {
+      if (byId.has(id)) removeStroke(id);
+      else tombstone(id);
+    }
   }
 
   // ------------------------- view (zoom / pan) -------------------------
@@ -602,6 +648,7 @@
   }
 
   function removeStroke(id) {
+    tombstone(id);
     const i = strokes.findIndex((s) => s.id === id);
     if (i < 0) return;
     const pg = strokes[i].pg;
@@ -613,7 +660,7 @@
 
   function clearPage(pg) {
     for (let i = strokes.length - 1; i >= 0; i--) {
-      if (strokes[i].pg === pg) { byId.delete(strokes[i].id); strokes.splice(i, 1); }
+      if (strokes[i].pg === pg) { tombstone(strokes[i].id); byId.delete(strokes[i].id); strokes.splice(i, 1); }
     }
     if (pg === page) redraw();
     persist();
@@ -716,7 +763,8 @@
     refreshStatus();
     const list =[['me', { name: myName, color, tool, down: isDown, me: true }]];
     for (const [o, p] of people) list.push([o, p]);
-    const sig = list.map(([o, p]) => o + p.name + p.color + p.tool + (p.down ? 1 : 0)).join('|');
+    const lagText = (p) => (p.lag ? ' · تأخیر ' + (p.lag < 1000 ? Math.round(p.lag / 10) * 10 + 'ms' : (p.lag / 1000).toFixed(1) + 's') : '');
+    const sig = list.map(([o, p]) => o + p.name + p.color + p.tool + (p.down ? 1 : 0) + lagText(p)).join('|');
     if (sig === peopleSig) return;
     peopleSig = sig;
     const host = $('people');
@@ -734,7 +782,7 @@
       const nm = document.createElement('b');
       nm.textContent = p.me ? p.name + ' (تو)' : p.name;
       const tl = document.createElement('small');
-      tl.textContent = p.down ? (p.tool === 'fill' ? 'رنگ می‌زند…' : p.tool === 'eraser' ? 'پاک می‌کند…' : 'می‌کشد…') : (TOOL_NAMES[p.tool] || '');
+      tl.textContent = (p.down ? (p.tool === 'fill' ? 'رنگ می‌زند…' : p.tool === 'eraser' ? 'پاک می‌کند…' : 'می‌کشد…') : (TOOL_NAMES[p.tool] || '')) + lagText(p);
       chip.append(dot, nm, tl);
       host.appendChild(chip);
     }
@@ -838,11 +886,14 @@
       return;
     }
     notePath(msg.f, via);
-    if (msg.to && msg.to !== me) return;              // addressed to somebody else
+    if (msg.to && msg.to !== me) {                    // addressed to somebody else
+      if (isHost && from) for (const c of guests) if (c !== from && c.open) c.send(msg);
+      return;
+    }
     if (msg.m) { if (seen.has(msg.m)) return; markSeen(msg.m); }
     switch (msg.t) {
       case 'begin': {
-        if (!byId.has(msg.s.id)) {
+        if (!byId.has(msg.s.id) && !deleted.has(msg.s.id)) {
           const s = plain(msg.s);
           const onTop = addStroke(s);
           if (s.pg === page) {
@@ -872,13 +923,38 @@
       case 'cur': showCursor(msg); break;
       case 'pres': onPresence(msg); break;
       case 'sync':
+        applyDeleted(msg.del);
         mergeStrokes(msg.strokes);
         if (msg.page && msg.page !== page) setPage(msg.page, false);
         break;
       case 'who':
-        // somebody joined through the relay: send them what we have
-        setTimeout(() => publishState(msg.f, true), 150 + Math.random() * 700);
+        // somebody (re)connected through the relay and told us what they have:
+        // send only what they are missing, and tell them what we have
+        applyDeleted(msg.del);
+        sendMissing(msg.f, parseDigest(msg.have), true);
+        send({ t: 'have', to: msg.f, have: digest(), del: deletedQ.slice(-500) });
         return;
+      case 'have':
+        applyDeleted(msg.del);
+        sendMissing(msg.f, parseDigest(msg.have), false);
+        return;
+      case 'sum': {
+        // periodic check: if our pictures differ, exchange the missing pieces
+        if (msg.h !== digestHash()) {
+          const last = lastReconcile.get(msg.f) || 0;
+          if (performance.now() - last > 10000) {
+            lastReconcile.set(msg.f, performance.now());
+            send({ t: 'have', to: msg.f, have: digest(), del: deletedQ.slice(-500) });
+          }
+        }
+        return;
+      }
+      case 'pp': send({ t: 'pr', to: msg.f, k: msg.k }); return;          // latency probe
+      case 'pr': {
+        const p = people.get(msg.f);
+        if (p) { const d = performance.now() - msg.k; p.lag = p.lag ? p.lag * 0.6 + d * 0.4 : d; renderPeople(); }
+        return;
+      }
       case 'hello': {
         // a guest (re)joined over WebRTC and tells us what it has drawn so far
         if (isHost) {
@@ -928,6 +1004,16 @@
   }
   // for troubleshooting from the browser console: __sbRelays()
   window.__sbRelays = () => relays.map((r) => ({ url: r.b.url, up: r.up, rtt: Math.round(r.rtt || 0), sent: r.sent || 0 }));
+  // debug: simulate a mobile connection dropping for a few seconds
+  window.__sbDropRelay = (ms = 5000) => relays.forEach((r) => {
+    if (!r.c) return;
+    const c = r.c;
+    r.c = null; r.up = false;
+    try { c.end(true); } catch (_) { /* ignore */ }
+    updateMqUp();
+    clearTimeout(r.timer);
+    r.timer = setTimeout(() => connectRelay(r), ms);
+  });
 
   // ---- smart routing: for every person, remember how their messages reach us ----
   // paths: sender id -> { rtc: last time seen over WebRTC, relays: Map(relay -> last time seen) }
@@ -942,12 +1028,12 @@
 
   // which brokers to publish drawing data on: for each person who is NOT reachable over
   // WebRTC, the fastest broker on which we recently heard them. Nobody known -> all brokers.
-  function relayTargets() {
+  function relayTargets(to) {
     const up = relays.filter((r) => r.up);
-    if (!people.size) return up;
+    if (!to && !people.size) return up;
     const now = performance.now();
     const set = new Set();
-    for (const id of people.keys()) {
+    for (const id of (to ? [to] : people.keys())) {
       const p = paths.get(id);
       if (p && now - p.rtc < 8000) continue;            // direct link works for this person
       let best = null;
@@ -976,7 +1062,7 @@
   function relayPublish(msg) {
     if (!mqUp) return;
     // presence goes everywhere so people on any broker can find us
-    const targets = (msg.t === 'pres' || msg.t === 'who') ? relays.filter((r) => r.up) : relayTargets();
+    const targets = (msg.t === 'pres' || msg.t === 'who') ? relays.filter((r) => r.up) : relayTargets(msg.to);
     if (!targets.length) return;
     if (msg.t === 'cur') {
       const now = performance.now();
@@ -993,30 +1079,32 @@
     for (const r of relays) if (r.up) pub(r, { t: 'ping', f: me, k: performance.now() });
   }, 5000);
 
-  // send my strokes (in chunks: brokers limit message size); "to" = only for that person;
-  // "only" = publish on that broker only (used right after it connects)
-  function publishState(to, withPage, only) {
-    const targets = relays.filter((r) => r.up && (!only || r === only));
-    if (!targets.length) return;
-    const all = strokes.map(plain);
-    if (!all.length && !(withPage && page !== DEFAULT_PAGE)) return;
+  // send a person only the strokes they lack (or have only partly), in small chunks so live
+  // drawing messages are not stuck behind one huge message on a slow connection
+  const lastReconcile = new Map();
+  function sendMissing(to, theirs, withPage) {
+    const list = strokes.filter((s) => !theirs.has(s.id) || theirs.get(s.id) < s.pts.length).map(plain);
+    if (!list.length && !withPage) return;
     let chunk = [], size = 0;
     const out = (last) => {
-      const msg = { t: 'sync', strokes: chunk, f: me, m: me + ':' + (++mseq) };
-      if (to) msg.to = to;
+      const msg = { t: 'sync', to, strokes: chunk };
       if (withPage && last) msg.page = page;
-      const s = JSON.stringify(msg);
-      for (const r of targets) pub(r, s);
+      send(msg);
       chunk = []; size = 0;
     };
-    for (const st of all) {
+    for (const st of list) {
       const len = JSON.stringify(st).length;
-      if (size + len > 100000 && chunk.length) out(false);
+      if (size + len > 30000 && chunk.length) out(false);
       chunk.push(st);
       size += len;
     }
     out(true);
   }
+
+  // every 15s: a tiny fingerprint of my picture, so lost messages get repaired automatically
+  setInterval(() => { if (people.size) send({ t: 'sum', h: digestHash() }); }, 15000);
+  // every 5s: measure the real delay to each person (shown next to their name)
+  setInterval(() => { if (people.size) send({ t: 'pp', k: performance.now() }); }, 5000);
 
   function retryRelay(r) {
     r.tries++;
@@ -1046,8 +1134,8 @@
       r.up = true;
       r.tries = 0;
       c.subscribe(TOPIC, { qos: 0 });
-      pub(r, { t: 'who', f: me, m: me + ':' + (++mseq) });
-      publishState(null, false, r);   // like "hello": share what I already have
+      // say hello with a compact list of what I have; others answer with only what I lack
+      pub(r, { t: 'who', f: me, m: me + ':' + (++mseq), have: digest(), del: deletedQ.slice(-500) });
       updateMqUp();
       sendPresence();
     });
