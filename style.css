@@ -58,7 +58,59 @@ button.tool.active { background: var(--accent); }
   background: var(--panel);
   border-bottom: 1px solid #0b1220;
 }
-.brand { font-weight: 700; font-size: 1.1rem; margin-inline-end: auto; white-space: nowrap; }
+.brand { font-weight: 700; font-size: 1.1rem; white-space: nowrap; }
+
+/* who is in the room (like Figma's avatars) */
+.people {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 4px 2px;
+}
+.people::-webkit-scrollbar { display: none; }
+.chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  min-height: 0;
+  border-radius: 999px;
+  background: #0f172a;
+  border: 1.5px solid var(--c, #6366f1);
+  font-size: .8rem;
+  color: var(--text);
+  transition: box-shadow .2s;
+}
+.chip i { width: 10px; height: 10px; border-radius: 50%; background: var(--c, #6366f1); }
+.chip small { color: var(--muted); font-size: .72rem; }
+.chip.down { box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 35%, transparent); }
+button.chip:hover { background: #1e293b; }
+
+/* remote cursors: who is doing what */
+.cursor.idle { opacity: .35; }
+.cursor.down i { animation: ping .7s ease-out infinite; }
+@keyframes ping {
+  0% { box-shadow: 0 0 0 0 var(--c), 0 0 0 1px rgba(0,0,0,.35); }
+  100% { box-shadow: 0 0 0 20px transparent, 0 0 0 1px rgba(0,0,0,.35); }
+}
+.cursor.eraser i { background: #fff; border: 3px solid var(--c); }
+.ripple { position: absolute; width: 0; height: 0; }
+.ripple::before, .ripple::after {
+  content: '';
+  position: absolute;
+  left: -10px; top: -10px;
+  width: 20px; height: 20px;
+  border-radius: 50%;
+  border: 4px solid var(--c);
+  animation: rip 1s ease-out forwards;
+}
+.ripple::after { animation-delay: .2s; opacity: 0; }
+@keyframes rip { from { transform: scale(.3); opacity: 1; } to { transform: scale(9); opacity: 0; } }
 
 .status {
   display: inline-flex;
@@ -258,8 +310,9 @@ dialog::backdrop { background: rgba(2,6,23,.7); }
 @media (max-width: 720px) {
   .long { display: none; }
   .short { display: inline; }
-  .bar { padding: 6px 10px; padding-top: calc(6px + env(safe-area-inset-top)); gap: 8px; }
-  .brand { font-size: 1rem; }
+  .bar { padding: 6px 10px; padding-top: calc(6px + env(safe-area-inset-top)); gap: 6px 8px; flex-wrap: wrap; }
+  .brand { font-size: 1rem; margin-inline-end: auto; }
+  .people { order: 10; flex: 1 1 100%; }
   .status { padding: 5px 10px; font-size: .8rem; }
   .stage-wrap { padding: 6px; }
   .stage { border-radius: 8px; }

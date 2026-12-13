@@ -306,14 +306,19 @@
     }
   }
 
-  function sendCursor(p, hide) {
+  let isDown = false;       // my pen/finger is pressed right now
+  let lastPos = [W / 2, H / 2];
+  function sendCursor(p, hide, force) {
     const now = performance.now();
-    if (!hide && now - lastCursorSent < 40) return;
+    if (!hide && !force && now - lastCursorSent < 40) return;
     lastCursorSent = now;
-    send({ t: 'cur', o: me, n: myName, x: p ? p[0] / W : 0, y: p ? p[1] / H : 0, c: tool === 'eraser' ? '#64748b' : color, hide: !!hide });
+    if (p) lastPos = p;
+    const q = p || lastPos;
+    send({ t: 'cur', o: me, n: myName, x: q[0] / W, y: q[1] / H, c: color, tl: tool, sz: size, dn: isDown, hide: !!hide });
   }
 
   function cancelCurrent() {
+    isDown = false;
     fillPending = null;
     if (cur) {
       const id = cur.id;
@@ -361,6 +366,9 @@
     e.preventDefault();
     canvas.setPointerCapture(e.pointerId);
     const p = pos(e);
+    isDown = true;
+    sendCursor(p, false, true);
+    renderPeople();
     if (tool === 'fill') { fillPending = { p, x: e.clientX, y: e.clientY }; return; }
     cur = { id: me + '-' + (++seq), owner: me, color, size, erase: tool === 'eraser', fill: false, pg: page, pts: [p] };
     addStroke(cur);
@@ -414,6 +422,11 @@
       if (touches.size > 0) return;
     }
     if (mousePan) { mousePan = null; return; }
+    if (isDown) {
+      isDown = false;
+      sendCursor(null, e.pointerType === 'touch', true); // a lifted finger leaves a dimmed cursor
+      renderPeople();
+    }
     if (fillPending && e.type === 'pointerup') {
       const p = fillPending.p;
       fillPending = null;
@@ -477,30 +490,117 @@
   }
 
   // -------------------------- remote cursors --------------------------
-  const cursors = new Map(); // owner -> {el, label, t}
-  function showCursor(o, x, y, c, hide, name) {
-    let entry = cursors.get(o);
-    if (hide) { if (entry) entry.el.style.opacity = '0'; return; }
-    if (!entry) {
+  const TOOL_NAMES = { pen: 'قلم', fill: 'سطل رنگ', eraser: 'پاک‌کن' };
+  // owner -> { name, color, tool, down, pos:[x,y] (0..1), t (last heard), moved, hide, el, label }
+  const people = new Map();
+
+  function touchPerson(o, d) {
+    let p = people.get(o);
+    if (!p) {
+      p = { name: 'همکار', color: '#6366f1', tool: 'pen', down: false, pos: null, t: 0, moved: 0, hide: false, el: null, label: null };
+      people.set(o, p);
+    }
+    p.t = performance.now();
+    if (d.n) p.name = d.n;
+    if (d.c) p.color = d.c;
+    if (d.tl) p.tool = d.tl;
+    return p;
+  }
+
+  function paintCursor(p) {
+    if (!p.el) return;
+    p.label.textContent = p.name + ' · ' + (TOOL_NAMES[p.tool] || '');
+    p.el.style.setProperty('--c', p.color);
+    p.el.classList.toggle('down', !!p.down);
+    p.el.classList.toggle('eraser', p.tool === 'eraser');
+  }
+
+  function showCursor(msg) {
+    const p = touchPerson(msg.o, msg);
+    p.down = !!msg.dn;
+    p.hide = !!msg.hide;
+    p.moved = performance.now();
+    p.pos = [msg.x, msg.y];
+    if (!p.el) {
       const el = document.createElement('div');
       el.className = 'cursor';
       el.innerHTML = '<i></i><b></b>';
       cursorsEl.appendChild(el);
-      entry = { el, label: el.querySelector('b'), t: 0 };
-      cursors.set(o, entry);
+      p.el = el;
+      p.label = el.querySelector('b');
     }
-    entry.t = performance.now();
-    entry.label.textContent = name || 'همکار';
-    entry.el.style.setProperty('--c', c || '#6366f1');
-    entry.el.style.left = (x * 100) + '%';
-    entry.el.style.top = (y * 100) + '%';
-    entry.el.style.opacity = '1';
+    p.el.style.left = (msg.x * 100) + '%';
+    p.el.style.top = (msg.y * 100) + '%';
+    p.el.classList.toggle('idle', p.hide);
+    paintCursor(p);
+    renderPeople();
   }
+
+  function onPresence(msg) {
+    paintCursor(touchPerson(msg.o, msg));
+    renderPeople();
+  }
+
+  // an expanding ring where somebody just filled a region
+  function ripple(x, y, c) {
+    const r = document.createElement('div');
+    r.className = 'ripple';
+    r.style.left = (x / W * 100) + '%';
+    r.style.top = (y / H * 100) + '%';
+    r.style.setProperty('--c', c);
+    cursorsEl.appendChild(r);
+    setTimeout(() => r.remove(), 1300);
+  }
+
+  let peopleSig = '';
+  function renderPeople() {
+    const list = [['me', { name: myName, color, tool, down: isDown, me: true }]];
+    for (const [o, p] of people) list.push([o, p]);
+    const sig = list.map(([o, p]) => o + p.name + p.color + p.tool + (p.down ? 1 : 0)).join('|');
+    if (sig === peopleSig) return;
+    peopleSig = sig;
+    const host = $('people');
+    host.textContent = '';
+    for (const [o, p] of list) {
+      const chip = document.createElement(p.me ? 'span' : 'button');
+      chip.className = 'chip' + (p.down ? ' down' : '');
+      chip.style.setProperty('--c', p.color);
+      if (!p.me) {
+        chip.type = 'button';
+        chip.title = 'برو به جایی که ' + p.name + ' کار می‌کند';
+        chip.addEventListener('click', () => focusOn(o));
+      }
+      const dot = document.createElement('i');
+      const nm = document.createElement('b');
+      nm.textContent = p.me ? p.name + ' (تو)' : p.name;
+      const tl = document.createElement('small');
+      tl.textContent = p.down ? (p.tool === 'fill' ? 'رنگ می‌زند…' : p.tool === 'eraser' ? 'پاک می‌کند…' : 'می‌کشد…') : (TOOL_NAMES[p.tool] || '');
+      chip.append(dot, nm, tl);
+      host.appendChild(chip);
+    }
+  }
+
+  // move my view to where somebody else is working
+  function focusOn(o) {
+    const p = people.get(o);
+    if (!p || !p.pos) { toast('هنوز نشانگرش را ندیده‌ام'); return; }
+    const sw = stage.clientWidth, sh = stage.clientHeight;
+    zoom.s = Math.max(zoom.s, 2.5);
+    zoom.x = sw / 2 - p.pos[0] * sw * zoom.s;
+    zoom.y = sh / 2 - p.pos[1] * sh * zoom.s;
+    applyZoom();
+  }
+
+  function sendPresence() { send({ t: 'pres', o: me, n: myName, c: color, tl: tool }); }
+  setInterval(sendPresence, 4000);
+
   setInterval(() => {
     const now = performance.now();
-    for (const [o, entry] of cursors) {
-      if (now - entry.t > 5000) { entry.el.remove(); cursors.delete(o); }
+    for (const [o, p] of people) {
+      if (now - p.t > 12000) { if (p.el) p.el.remove(); people.delete(o); continue; }
+      if (p.el) p.el.classList.toggle('idle', p.hide || now - p.moved > 6000);
     }
+    renderPeople();
   }, 2000);
 
   // ----------------------------- network -----------------------------
@@ -544,7 +644,9 @@
         if (!byId.has(msg.s.id)) {
           const s = plain(msg.s);
           addStroke(s);
-          if (s.pg === page) { if (s.fill) drawFill(s); else drawDot(s, s.pts[0]); }
+          if (s.pg === page) {
+            if (s.fill) { if (drawFill(s)) ripple(s.pts[0][0], s.pts[0][1], s.color); } else drawDot(s, s.pts[0]);
+          }
         }
         break;
       }
@@ -561,7 +663,8 @@
       case 'undo': removeStroke(msg.id); break;
       case 'clear': clearPage(msg.pg || 'blank'); break;
       case 'page': if (msg.id !== page) setPage(msg.id, false); break;
-      case 'cur': showCursor(msg.o, msg.x, msg.y, msg.c, msg.hide, msg.n); break;
+      case 'cur': showCursor(msg); break;
+      case 'pres': onPresence(msg); break;
       case 'count': online = msg.n; refreshStatus(); break;
       case 'sync':
         mergeStrokes(msg.strokes);
@@ -623,6 +726,7 @@
         guests.add(c);
         c.send({ t: 'sync', strokes: strokes.map(plain), page });
         broadcastCount();
+        sendPresence();
       });
       c.on('data', (m) => handle(m, c));
       c.on('close', () => { guests.delete(c); broadcastCount(); });
@@ -668,6 +772,7 @@
         online = 2;
         refreshStatus();
         c.send({ t: 'hello', strokes: strokes.map(plain) });
+        sendPresence();
       });
       c.on('data', (m) => handle(m, null));
       c.on('close', () => { if (peer === p) restart(); });
@@ -711,6 +816,8 @@
       $(id).setAttribute('aria-pressed', String(t === name));
     }
     canvas.style.cursor = t === 'fill' ? 'cell' : 'crosshair';
+    renderPeople();
+    sendPresence();
   }
 
   function setColor(c) {
@@ -718,6 +825,8 @@
     if (tool === 'eraser') setTool('pen');
     $('colorInput').value = c;
     document.querySelectorAll('.swatch').forEach((el) => el.classList.toggle('active', el.dataset.c === c));
+    renderPeople();
+    sendPresence();
   }
 
   const swatches = $('swatches');
@@ -753,7 +862,12 @@
   $('nameInput').value = myName;
   $('nameInput').addEventListener('input', (e) => {
     const v = e.target.value.trim().slice(0, 14);
-    if (v) { myName = v; try { localStorage.setItem('sb-name', v); } catch (_) { /* ignore */ } }
+    if (v) {
+      myName = v;
+      try { localStorage.setItem('sb-name', v); } catch (_) { /* ignore */ }
+      renderPeople();
+      sendPresence();
+    }
   });
 
   $('shareBtn').addEventListener('click', async () => {
