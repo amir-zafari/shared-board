@@ -2,57 +2,86 @@
 <html lang="fa" dir="rtl">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#111827">
-  <title>بوم مشترک — نقاشی آنلاین همزمان</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1e293b">
+  <title>بوم مشترک — نقاشی و رنگ‌آمیزی آنلاین همزمان</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header class="bar">
+  <header class="bar" id="bar">
     <div class="brand">بوم مشترک</div>
     <div id="status" class="status" data-state="connecting" role="status" aria-live="polite">
       <span class="dot"></span><span id="statusText">در حال اتصال…</span>
     </div>
     <div class="bar-actions">
-      <button id="shareBtn" class="primary" type="button">کپی لینک دعوت</button>
-      <button id="newRoomBtn" type="button">اتاق جدید</button>
+      <button id="shareBtn" class="primary" type="button"><span class="long">کپی لینک دعوت</span><span class="short">دعوت</span></button>
+      <button id="newRoomBtn" type="button"><span class="long">اتاق جدید</span><span class="short">جدید</span></button>
     </div>
   </header>
 
-  <main class="stage-wrap">
+  <main class="stage-wrap" id="stageWrap">
     <div class="stage" id="stage">
-      <canvas id="board" width="1600" height="900"></canvas>
-      <div id="cursors" aria-hidden="true"></div>
+      <div class="view" id="view">
+        <canvas id="board" width="1600" height="900"></canvas>
+        <canvas id="art" width="1600" height="900"></canvas>
+        <div id="cursors" aria-hidden="true"></div>
+      </div>
+      <div class="zoomctl">
+        <button id="zoomIn" type="button" aria-label="بزرگ‌نمایی">+</button>
+        <button id="zoomOut" type="button" aria-label="کوچک‌نمایی">−</button>
+        <button id="zoomReset" type="button" aria-label="اندازهٔ اصلی">۱:۱</button>
+      </div>
     </div>
   </main>
 
-  <footer class="tools">
-    <div class="group" id="swatches" aria-label="رنگ‌ها"></div>
-    <label class="group color-pick" title="رنگ دلخواه">
-      <input type="color" id="colorInput" value="#1f2937">
-    </label>
-
-    <div class="group">
-      <button id="penBtn" class="tool active" type="button" aria-pressed="true">قلم</button>
-      <button id="eraserBtn" class="tool" type="button" aria-pressed="false">پاک‌کن</button>
+  <footer class="tools" id="tools">
+    <div class="row colors">
+      <div class="group" id="swatches" aria-label="رنگ‌ها"></div>
+      <label class="color-pick" title="رنگ دلخواه">
+        <input type="color" id="colorInput" value="#1f2937" aria-label="رنگ دلخواه">
+      </label>
     </div>
 
-    <label class="group size">
-      <span>ضخامت</span>
-      <input type="range" id="sizeInput" min="1" max="60" value="6">
-      <span id="sizeLabel" class="size-label">6</span>
-    </label>
+    <div class="row main">
+      <div class="group">
+        <button id="penBtn" class="tool active" type="button" aria-pressed="true">قلم</button>
+        <button id="fillBtn" class="tool" type="button" aria-pressed="false">سطل رنگ</button>
+        <button id="eraserBtn" class="tool" type="button" aria-pressed="false">پاک‌کن</button>
+      </div>
 
-    <div class="group">
-      <button id="undoBtn" type="button" title="Ctrl+Z">برگشت</button>
-      <button id="clearBtn" type="button">پاک کردن بوم</button>
-      <button id="saveBtn" type="button">ذخیره تصویر</button>
+      <label class="group size">
+        <span>ضخامت</span>
+        <input type="range" id="sizeInput" min="1" max="60" value="8">
+        <span id="sizeLabel" class="size-label">8</span>
+      </label>
+
+      <div class="group">
+        <button id="pagesBtn" class="primary" type="button">نقاشی‌ها</button>
+        <button id="undoBtn" type="button" title="Ctrl+Z">برگشت</button>
+        <button id="clearBtn" type="button">پاک کردن</button>
+        <button id="saveBtn" type="button">ذخیره</button>
+      </div>
+
+      <label class="group name">
+        <span>نام من</span>
+        <input type="text" id="nameInput" maxlength="14" autocomplete="off">
+      </label>
     </div>
   </footer>
+
+  <dialog id="pagesDlg">
+    <div class="dlg-head">
+      <b>یک نقاشی برای رنگ‌آمیزی انتخاب کن</b>
+      <button id="closeDlg" type="button">بستن</button>
+    </div>
+    <p class="hint">انتخاب برای همهٔ اتاق عوض می‌شود. رنگ‌های هر نقاشی جدا نگه داشته می‌شود و با برگشتن به آن، دوباره می‌بینی‌شان.</p>
+    <div id="pageGrid" class="grid"></div>
+  </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="pages.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

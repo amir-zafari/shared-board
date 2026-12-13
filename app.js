@@ -2,27 +2,50 @@
   'use strict';
 
   // ------------------------------------------------------------------
-  // Shared drawing board over WebRTC (PeerJS).
+  // Shared drawing / coloring board over WebRTC (PeerJS).
   // Everyone who opens the same link (#room) lands in the same room.
   // The first one to arrive becomes the "host" (a peer with a well-known id),
   // everyone else connects to it. The host relays messages between guests.
-  // No server of our own is needed -> works on GitHub Pages.
+  // Drawings are also saved in each browser (localStorage) so a refresh keeps them.
   // ------------------------------------------------------------------
 
   const W = 1600, H = 900;
   const PREFIX = 'sharedboard-v1-';
-  const COLORS = ['#1f2937', '#ef4444', '#f97316', '#eab308', '#22c55e', '#06b6d4', '#3b82f6', '#8b5cf6', '#ec4899', '#ffffff'];
+  const COLORS = ['#1f2937', '#ef4444', '#f97316', '#eab308', '#22c55e', '#06b6d4', '#3b82f6', '#8b5cf6', '#ec4899', '#a16207', '#ffffff'];
+  const DEFAULT_PAGE = 'house';
+
+  const ICE = {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:global.stun.twilio.com:3478' },
+      // public relay used only when a direct connection is impossible
+      {
+        urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turn:openrelay.metered.ca:443?transport=tcp'],
+        username: 'openrelayproject',
+        credential: 'openrelayproject',
+      },
+    ],
+  };
 
   const $ = (id) => document.getElementById(id);
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
   const canvas = $('board');
   const ctx = canvas.getContext('2d');
+  const artCtx = $('art').getContext('2d');
   const cursorsEl = $('cursors');
+  const stage = $('stage');
+  const view = $('view');
 
   const me = Math.random().toString(36).slice(2, 9);
   let seq = 0;
   let tool = 'pen';
-  let color = COLORS[0];
-  let size = 6;
+  // every person gets their own pen: colour, thickness and name are local to them
+  let color = COLORS[1 + Math.floor(Math.random() * (COLORS.length - 2))];
+  let size = 8;
+  let myName = '';
+  try { myName = localStorage.getItem('sb-name') || ''; } catch (_) { /* ignore */ }
+  if (!myName) myName = 'مهمان ' + (10 + Math.floor(Math.random() * 90));
 
   // ---------------------------- room ----------------------------
   function makeRoomCode() {
@@ -37,15 +60,43 @@
     history.replaceState(null, '', '#' + room);
   }
 
-  // --------------------------- strokes ---------------------------
-  const strokes = [];          // ordered list of all strokes
+  // --------------------------- state ---------------------------
+  const strokes = [];          // ordered list of all strokes (every page)
   const byId = new Map();
+  let page = DEFAULT_PAGE;     // current coloring page ("blank" = empty board)
+
+  function plain(s) {
+    return { id: s.id, owner: s.owner, color: s.color, size: s.size, erase: !!s.erase, fill: !!s.fill, pg: s.pg, pts: s.pts };
+  }
 
   function addStroke(s) {
     strokes.push(s);
     byId.set(s.id, s);
+    persist();
   }
 
+  // ---------------------- save in this browser ----------------------
+  const STORE = 'sb-room-' + room;
+  let persistTimer = null;
+  function persist() {
+    clearTimeout(persistTimer);
+    persistTimer = setTimeout(() => {
+      try { localStorage.setItem(STORE, JSON.stringify({ page, strokes: strokes.map(plain) })); } catch (_) { /* quota / private mode */ }
+    }, 500);
+  }
+  function restore() {
+    try {
+      const d = JSON.parse(localStorage.getItem(STORE) || 'null');
+      if (!d) return;
+      for (const s of d.strokes || []) if (!byId.has(s.id)) { strokes.push(plain(s)); byId.set(s.id, strokes[strokes.length - 1]); }
+      if (d.page && Pages.has(d.page)) page = d.page;
+    } catch (_) { /* ignore */ }
+  }
+  window.addEventListener('pagehide', () => {
+    try { localStorage.setItem(STORE, JSON.stringify({ page, strokes: strokes.map(plain) })); } catch (_) { /* ignore */ }
+  });
+
+  // --------------------------- drawing ---------------------------
   function setupCtx(s) {
     ctx.globalCompositeOperation = s.erase ? 'destination-out' : 'source-over';
     ctx.strokeStyle = s.color;
@@ -54,29 +105,106 @@
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
   }
-
   function drawDot(s, p) {
-    ctx.save();
-    setupCtx(s);
-    ctx.beginPath();
-    ctx.arc(p[0], p[1], s.size / 2, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.save(); setupCtx(s);
+    ctx.beginPath(); ctx.arc(p[0], p[1], s.size / 2, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  function drawSeg(s, a, b) {
+    ctx.save(); setupCtx(s);
+    ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
     ctx.restore();
   }
 
-  function drawSeg(s, a, b) {
+  // ---- bucket fill: flood the region (bounded by the picture's lines) ----
+  function hexToRgb(h) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(h || '');
+    const n = m ? parseInt(m[1], 16) : 0;
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  function computeFill(s) {
+    const barrier = Pages.get(s.pg).barrier;
+    let sx = clamp(s.pts[0][0], 0, W - 1), sy = clamp(s.pts[0][1], 0, H - 1);
+    let found = false;
+    search: for (let r = 0; r <= 4; r++) {
+      for (let dy = -r; dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          const x = sx + dx, y = sy + dy;
+          if (x < 0 || y < 0 || x >= W || y >= H) continue;
+          if (!barrier[y * W + x]) { sx = x; sy = y; found = true; break search; }
+        }
+      }
+    }
+    if (!found) return null;
+
+    const region = new Uint8Array(W * H);
+    const stack = [sx, sy];
+    let minX = W, maxX = 0, minY = H, maxY = 0;
+    while (stack.length) {
+      const y = stack.pop(), x = stack.pop();
+      const row = y * W;
+      if (region[row + x] || barrier[row + x]) continue;
+      let l = x; while (l > 0 && !barrier[row + l - 1] && !region[row + l - 1]) l--;
+      let r = x; while (r < W - 1 && !barrier[row + r + 1] && !region[row + r + 1]) r++;
+      for (let i = l; i <= r; i++) region[row + i] = 1;
+      if (l < minX) minX = l; if (r > maxX) maxX = r;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      for (const ny of [y - 1, y + 1]) {
+        if (ny < 0 || ny >= H) continue;
+        const nrow = ny * W;
+        let span = false;
+        for (let i = l; i <= r; i++) {
+          const free = !barrier[nrow + i] && !region[nrow + i];
+          if (free && !span) { stack.push(i, ny); span = true; } else if (!free) span = false;
+        }
+      }
+    }
+
+    // grow the region by 2px so the colour tucks under the line (no white halo)
+    const pad = 3;
+    const bx = Math.max(0, minX - pad), by = Math.max(0, minY - pad);
+    const bw = Math.min(W - 1, maxX + pad) - bx + 1, bh = Math.min(H - 1, maxY + pad) - by + 1;
+    const a = new Uint8Array(bw * bh), b = new Uint8Array(bw * bh);
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) a[y * bw + x] = region[(y + by) * W + x + bx];
+    }
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        let v = 0;
+        for (let k = -2; k <= 2 && !v; k++) { const xx = x + k; if (xx >= 0 && xx < bw && a[y * bw + xx]) v = 1; }
+        b[y * bw + x] = v;
+      }
+    }
+    const tmp = document.createElement('canvas');
+    tmp.width = bw; tmp.height = bh;
+    const tctx = tmp.getContext('2d');
+    const img = tctx.createImageData(bw, bh);
+    const [cr, cg, cb] = hexToRgb(s.color);
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        let v = 0;
+        for (let k = -2; k <= 2 && !v; k++) { const yy = y + k; if (yy >= 0 && yy < bh && b[yy * bw + x]) v = 1; }
+        if (v) { const i = (y * bw + x) * 4; img.data[i] = cr; img.data[i + 1] = cg; img.data[i + 2] = cb; img.data[i + 3] = 255; }
+      }
+    }
+    tctx.putImageData(img, 0, 0);
+    return { x: bx, y: by, canvas: tmp };
+  }
+  function drawFill(s) {
+    if (!s._fill) s._fill = computeFill(s) || { x: 0, y: 0, canvas: null };
+    if (!s._fill.canvas) return false;
     ctx.save();
-    setupCtx(s);
-    ctx.beginPath();
-    ctx.moveTo(a[0], a[1]);
-    ctx.lineTo(b[0], b[1]);
-    ctx.stroke();
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(s._fill.canvas, s._fill.x, s._fill.y);
     ctx.restore();
+    return true;
   }
 
   function redraw() {
     ctx.clearRect(0, 0, W, H);
     for (const s of strokes) {
+      if (s.pg !== page) continue;
+      if (s.fill) { drawFill(s); continue; }
       if (s.pts.length === 1) { drawDot(s, s.pts[0]); continue; }
       ctx.save();
       setupCtx(s);
@@ -88,8 +216,20 @@
     }
   }
 
-  function plain(s) {
-    return { id: s.id, owner: s.owner, color: s.color, size: s.size, erase: s.erase, pts: s.pts };
+  function paintArt() {
+    artCtx.clearRect(0, 0, W, H);
+    const art = Pages.get(page);
+    if (art.canvas) artCtx.drawImage(art.canvas, 0, 0);
+  }
+
+  function setPage(id, broadcast) {
+    if (!Pages.has(id)) id = 'blank';
+    page = id;
+    paintArt();
+    redraw();
+    markPages();
+    persist();
+    if (broadcast) send({ t: 'page', id });
   }
 
   // merge strokes we do not have yet; returns true if anything changed
@@ -102,17 +242,59 @@
     return changed;
   }
 
+  // ------------------------- view (zoom / pan) -------------------------
+  const zoom = { s: 1, x: 0, y: 0 };
+  function applyZoom() {
+    const sw = stage.clientWidth, sh = stage.clientHeight;
+    zoom.s = clamp(zoom.s, 1, 6);
+    zoom.x = clamp(zoom.x, sw * (1 - zoom.s), 0);
+    zoom.y = clamp(zoom.y, sh * (1 - zoom.s), 0);
+    view.style.transform = `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})`;
+    view.style.setProperty('--inv', String(1 / zoom.s));
+  }
+  function zoomAt(cx, cy, ns) {
+    ns = clamp(ns, 1, 6);
+    const vx = (cx - zoom.x) / zoom.s, vy = (cy - zoom.y) / zoom.s;
+    zoom.s = ns; zoom.x = cx - vx * ns; zoom.y = cy - vy * ns;
+    applyZoom();
+  }
+  stage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const r = stage.getBoundingClientRect();
+    zoomAt(e.clientX - r.left, e.clientY - r.top, zoom.s * Math.exp(-e.deltaY * 0.0015));
+  }, { passive: false });
+  $('zoomIn').addEventListener('click', () => zoomAt(stage.clientWidth / 2, stage.clientHeight / 2, zoom.s * 1.5));
+  $('zoomOut').addEventListener('click', () => zoomAt(stage.clientWidth / 2, stage.clientHeight / 2, zoom.s / 1.5));
+  $('zoomReset').addEventListener('click', () => { zoom.s = 1; zoom.x = 0; zoom.y = 0; applyZoom(); });
+
+  // keep the board as big as possible in the space between header and toolbar
+  function fit() {
+    const wrap = $('stageWrap');
+    const cs = getComputedStyle(wrap);
+    const h = wrap.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+    document.documentElement.style.setProperty('--avail-h', Math.max(120, h) + 'px');
+    applyZoom();
+  }
+  if (window.ResizeObserver) new ResizeObserver(fit).observe($('stageWrap'));
+  window.addEventListener('resize', fit);
+  window.addEventListener('orientationchange', () => setTimeout(fit, 150));
+
   // ------------------------- local drawing -------------------------
   let cur = null;          // stroke currently being drawn by me
   let pending = [];        // points not yet sent
   let flushTimer = null;
   let lastCursorSent = 0;
+  let fillPending = null;
+  const touches = new Map();
+  let gesture = null;
+  let mousePan = null;
+  let spaceDown = false;
 
   function pos(e) {
     const r = canvas.getBoundingClientRect();
     return [
-      Math.round(((e.clientX - r.left) * W) / r.width),
-      Math.round(((e.clientY - r.top) * H) / r.height),
+      clamp(Math.round(((e.clientX - r.left) * W) / r.width), 0, W),
+      clamp(Math.round(((e.clientY - r.top) * H) / r.height), 0, H),
     ];
   }
 
@@ -128,23 +310,90 @@
     const now = performance.now();
     if (!hide && now - lastCursorSent < 40) return;
     lastCursorSent = now;
-    send({ t: 'cur', o: me, x: p ? p[0] / W : 0, y: p ? p[1] / H : 0, c: tool === 'eraser' ? '#64748b' : color, hide: !!hide });
+    send({ t: 'cur', o: me, n: myName, x: p ? p[0] / W : 0, y: p ? p[1] / H : 0, c: tool === 'eraser' ? '#64748b' : color, hide: !!hide });
   }
 
+  function cancelCurrent() {
+    fillPending = null;
+    if (cur) {
+      const id = cur.id;
+      cur = null; pending = [];
+      removeStroke(id);
+      send({ t: 'undo', id });
+    }
+  }
+
+  function gestureState() {
+    const pts = [...touches.values()].slice(0, 2);
+    const r = stage.getBoundingClientRect();
+    return {
+      cx: (pts[0][0] + pts[1][0]) / 2 - r.left,
+      cy: (pts[0][1] + pts[1][1]) / 2 - r.top,
+      d: Math.max(1, Math.hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1])),
+    };
+  }
+
+  function doFill(p) {
+    const s = { id: me + '-' + (++seq), owner: me, color, size: 0, erase: false, fill: true, pg: page, pts: [p] };
+    s._fill = computeFill(s);
+    if (!s._fill) { toast('اینجا خط است؛ داخل یکی از قسمت‌ها بزن'); return; }
+    addStroke(s);
+    drawFill(s);
+    send({ t: 'begin', s: plain(s) });
+  }
+
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
   canvas.addEventListener('pointerdown', (e) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (e.pointerType === 'touch') {
+      touches.set(e.pointerId, [e.clientX, e.clientY]);
+      canvas.setPointerCapture(e.pointerId);
+      if (touches.size === 2) { cancelCurrent(); gesture = gestureState(); return; }
+      if (touches.size > 2) return;
+    } else if (e.button === 1 || e.button === 2 || spaceDown) {
+      e.preventDefault();
+      canvas.setPointerCapture(e.pointerId);
+      mousePan = { x: e.clientX, y: e.clientY, tx: zoom.x, ty: zoom.y };
+      return;
+    } else if (e.button !== 0) {
+      return;
+    }
     e.preventDefault();
     canvas.setPointerCapture(e.pointerId);
     const p = pos(e);
-    cur = { id: me + '-' + (++seq), owner: me, color, size, erase: tool === 'eraser', pts: [p] };
+    if (tool === 'fill') { fillPending = { p, x: e.clientX, y: e.clientY }; return; }
+    cur = { id: me + '-' + (++seq), owner: me, color, size, erase: tool === 'eraser', fill: false, pg: page, pts: [p] };
     addStroke(cur);
     drawDot(cur, p);
     send({ t: 'begin', s: plain(cur) });
   });
 
   canvas.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'touch') {
+      if (touches.has(e.pointerId)) touches.set(e.pointerId, [e.clientX, e.clientY]);
+      if (gesture && touches.size >= 2) {
+        const g = gestureState();
+        const ns = clamp(zoom.s * (g.d / gesture.d), 1, 6);
+        const vx = (gesture.cx - zoom.x) / zoom.s, vy = (gesture.cy - zoom.y) / zoom.s;
+        zoom.s = ns; zoom.x = g.cx - vx * ns; zoom.y = g.cy - vy * ns;
+        applyZoom();
+        gesture = g;
+        return;
+      }
+      if (touches.size > 1) return;
+    }
+    if (mousePan) {
+      zoom.x = mousePan.tx + (e.clientX - mousePan.x);
+      zoom.y = mousePan.ty + (e.clientY - mousePan.y);
+      applyZoom();
+      return;
+    }
     const p = pos(e);
     sendCursor(p, false);
+    if (fillPending) {
+      if (Math.hypot(e.clientX - fillPending.x, e.clientY - fillPending.y) > 12) fillPending = null;
+      return;
+    }
     if (!cur) return;
     const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
     for (const ev of events.length ? events : [e]) {
@@ -158,19 +407,30 @@
     if (!flushTimer) flushTimer = setTimeout(flush, 30);
   });
 
-  function endStroke() {
-    if (!cur) return;
-    flush();
-    cur = null;
+  function onUp(e) {
+    if (e.pointerType === 'touch') {
+      touches.delete(e.pointerId);
+      if (touches.size < 2) gesture = null;
+      if (touches.size > 0) return;
+    }
+    if (mousePan) { mousePan = null; return; }
+    if (fillPending && e.type === 'pointerup') {
+      const p = fillPending.p;
+      fillPending = null;
+      doFill(p);
+      return;
+    }
+    fillPending = null;
+    if (cur) { flush(); cur = null; persist(); }
   }
-  canvas.addEventListener('pointerup', endStroke);
-  canvas.addEventListener('pointercancel', endStroke);
-  canvas.addEventListener('pointerleave', () => sendCursor(null, true));
+  canvas.addEventListener('pointerup', onUp);
+  canvas.addEventListener('pointercancel', onUp);
+  canvas.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') sendCursor(null, true); });
 
   // ----------------------------- actions -----------------------------
   function undo() {
     for (let i = strokes.length - 1; i >= 0; i--) {
-      if (strokes[i].owner === me) {
+      if (strokes[i].owner === me && strokes[i].pg === page) {
         const s = strokes[i];
         removeStroke(s.id);
         send({ t: 'undo', id: s.id });
@@ -182,15 +442,19 @@
   function removeStroke(id) {
     const i = strokes.findIndex((s) => s.id === id);
     if (i < 0) return;
+    const pg = strokes[i].pg;
     strokes.splice(i, 1);
     byId.delete(id);
-    redraw();
+    if (pg === page) redraw();
+    persist();
   }
 
-  function clearAll() {
-    strokes.length = 0;
-    byId.clear();
-    redraw();
+  function clearPage(pg) {
+    for (let i = strokes.length - 1; i >= 0; i--) {
+      if (strokes[i].pg === pg) { byId.delete(strokes[i].id); strokes.splice(i, 1); }
+    }
+    if (pg === page) redraw();
+    persist();
   }
 
   function save() {
@@ -200,6 +464,7 @@
     c.fillStyle = '#fff';
     c.fillRect(0, 0, W, H);
     c.drawImage(canvas, 0, 0);
+    c.drawImage($('art'), 0, 0);
     out.toBlob((blob) => {
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -212,19 +477,20 @@
   }
 
   // -------------------------- remote cursors --------------------------
-  const cursors = new Map(); // owner -> {el, t}
-  function showCursor(o, x, y, c, hide) {
+  const cursors = new Map(); // owner -> {el, label, t}
+  function showCursor(o, x, y, c, hide, name) {
     let entry = cursors.get(o);
     if (hide) { if (entry) entry.el.style.opacity = '0'; return; }
     if (!entry) {
       const el = document.createElement('div');
       el.className = 'cursor';
-      el.innerHTML = '<i></i><b>همکار</b>';
+      el.innerHTML = '<i></i><b></b>';
       cursorsEl.appendChild(el);
-      entry = { el, t: 0 };
+      entry = { el, label: el.querySelector('b'), t: 0 };
       cursors.set(o, entry);
     }
     entry.t = performance.now();
+    entry.label.textContent = name || 'همکار';
     entry.el.style.setProperty('--c', c || '#6366f1');
     entry.el.style.left = (x * 100) + '%';
     entry.el.style.top = (y * 100) + '%';
@@ -244,6 +510,7 @@
   const guests = new Set();          // host: open guest connections
   let online = 1;
   let restartTimer = null;
+  let failures = 0;                  // consecutive failed attempts to reach the host
 
   function setStatus(state, text) {
     $('status').dataset.state = state;
@@ -277,7 +544,7 @@
         if (!byId.has(msg.s.id)) {
           const s = plain(msg.s);
           addStroke(s);
-          drawDot(s, s.pts[0]);
+          if (s.pg === page) { if (s.fill) drawFill(s); else drawDot(s, s.pts[0]); }
         }
         break;
       }
@@ -285,22 +552,27 @@
         const s = byId.get(msg.id);
         if (!s) break;
         for (const q of msg.pts) {
-          drawSeg(s, s.pts[s.pts.length - 1], q);
+          if (s.pg === page) drawSeg(s, s.pts[s.pts.length - 1], q);
           s.pts.push(q);
         }
+        persist();
         break;
       }
       case 'undo': removeStroke(msg.id); break;
-      case 'clear': clearAll(); break;
-      case 'cur': showCursor(msg.o, msg.x, msg.y, msg.c, msg.hide); break;
+      case 'clear': clearPage(msg.pg || 'blank'); break;
+      case 'page': if (msg.id !== page) setPage(msg.id, false); break;
+      case 'cur': showCursor(msg.o, msg.x, msg.y, msg.c, msg.hide, msg.n); break;
       case 'count': online = msg.n; refreshStatus(); break;
-      case 'sync': mergeStrokes(msg.strokes); break;
+      case 'sync':
+        mergeStrokes(msg.strokes);
+        if (msg.page && msg.page !== page) setPage(msg.page, false);
+        break;
       case 'hello': {
         // a guest (re)joined and tells us what it has drawn so far
         if (isHost) {
           mergeStrokes(msg.strokes);
           const all = strokes.map(plain);
-          for (const c of guests) if (c.open) c.send({ t: 'sync', strokes: all });
+          for (const c of guests) if (c.open) c.send({ t: 'sync', strokes: all, page });
         }
         return;
       }
@@ -325,7 +597,7 @@
 
   function restart(delay) {
     teardown();
-    setStatus('connecting', 'در حال اتصال مجدد…');
+    setStatus('connecting', failures > 1 ? 'دوباره تلاش می‌کنم برای وصل شدن…' : 'در حال اتصال مجدد…');
     restartTimer = setTimeout(start, delay != null ? delay : 800 + Math.random() * 1500);
   }
 
@@ -336,11 +608,12 @@
   }
 
   function becomeHost() {
-    const p = new Peer(PREFIX + room);
+    const p = new Peer(PREFIX + room, { config: ICE });
     peer = p;
 
     p.on('open', () => {
       isHost = true;
+      failures = 0;
       online = 1;
       refreshStatus();
     });
@@ -348,7 +621,7 @@
     p.on('connection', (c) => {
       c.on('open', () => {
         guests.add(c);
-        c.send({ t: 'sync', strokes: strokes.map(plain) });
+        c.send({ t: 'sync', strokes: strokes.map(plain), page });
         broadcastCount();
       });
       c.on('data', (m) => handle(m, c));
@@ -371,17 +644,26 @@
   }
 
   function joinHost() {
-    const p = new Peer();
+    const p = new Peer({ config: ICE });
     peer = p;
     let timeout = null;
+    setStatus('connecting', 'در حال وصل شدن به دوستت…');
+
+    const giveUp = () => {
+      if (peer !== p) return;
+      failures++;
+      if (failures >= 2) setStatus('offline', 'وصل نمی‌شود؛ اینترنت/فیلتر یا VPN را چک کنید — نقاشی‌ها در مرورگر ذخیره می‌ماند');
+      restart(failures >= 2 ? 4000 : undefined);
+    };
 
     p.on('open', () => {
       const c = p.connect(PREFIX + room, { reliable: true });
       hostConn = c;
-      timeout = setTimeout(() => { if (!c.open && peer === p) restart(); }, 12000);
+      timeout = setTimeout(() => { if (!c.open) giveUp(); }, 15000);
 
       c.on('open', () => {
         clearTimeout(timeout);
+        failures = 0;
         isHost = false;
         online = 2;
         refreshStatus();
@@ -389,31 +671,46 @@
       });
       c.on('data', (m) => handle(m, null));
       c.on('close', () => { if (peer === p) restart(); });
-      c.on('error', () => { if (peer === p) restart(); });
+      c.on('error', () => { if (peer === p) giveUp(); });
     });
 
     p.on('error', (err) => {
       if (peer !== p) return;
       clearTimeout(timeout);
-      if (err.type === 'peer-unavailable') restart(500 + Math.random() * 1000); // host vanished: try to take over
-      else fatal(err);
+      if (err.type === 'peer-unavailable') {
+        // host vanished (or is still registered but dead): try to take over after a moment
+        failures++;
+        restart(500 + Math.random() * 1000);
+      } else {
+        fatal(err);
+      }
     });
   }
 
   function fatal(err) {
     console.warn('peer error', err);
-    setStatus('offline', 'اتصال برقرار نشد — دوباره تلاش می‌کنم…');
+    failures++;
+    setStatus('offline', 'اتصال به سرور برقرار نشد — دوباره تلاش می‌کنم…');
     restart(3000);
   }
 
   // ------------------------------ UI ------------------------------
   let toastTimer = null;
-  function toast(text) {
+  function toast(text, ms = 2000) {
     const t = $('toast');
     t.textContent = text;
     t.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.remove('show'), 1800);
+    toastTimer = setTimeout(() => t.classList.remove('show'), ms);
+  }
+
+  function setTool(t) {
+    tool = t;
+    for (const [id, name] of [['penBtn', 'pen'], ['fillBtn', 'fill'], ['eraserBtn', 'eraser']]) {
+      $(id).classList.toggle('active', t === name);
+      $(id).setAttribute('aria-pressed', String(t === name));
+    }
+    canvas.style.cursor = t === 'fill' ? 'cell' : 'crosshair';
   }
 
   function setColor(c) {
@@ -421,14 +718,6 @@
     if (tool === 'eraser') setTool('pen');
     $('colorInput').value = c;
     document.querySelectorAll('.swatch').forEach((el) => el.classList.toggle('active', el.dataset.c === c));
-  }
-
-  function setTool(t) {
-    tool = t;
-    $('penBtn').classList.toggle('active', t === 'pen');
-    $('eraserBtn').classList.toggle('active', t === 'eraser');
-    $('penBtn').setAttribute('aria-pressed', String(t === 'pen'));
-    $('eraserBtn').setAttribute('aria-pressed', String(t === 'eraser'));
   }
 
   const swatches = $('swatches');
@@ -446,6 +735,7 @@
 
   $('colorInput').addEventListener('input', (e) => setColor(e.target.value));
   $('penBtn').addEventListener('click', () => setTool('pen'));
+  $('fillBtn').addEventListener('click', () => setTool('fill'));
   $('eraserBtn').addEventListener('click', () => setTool('eraser'));
   $('sizeInput').addEventListener('input', (e) => {
     size = Number(e.target.value);
@@ -453,12 +743,18 @@
   });
   $('undoBtn').addEventListener('click', undo);
   $('clearBtn').addEventListener('click', () => {
-    if (!strokes.length) return;
-    if (!confirm('کل بوم برای همه پاک شود؟')) return;
-    clearAll();
-    send({ t: 'clear' });
+    if (!strokes.some((s) => s.pg === page)) return;
+    if (!confirm('رنگ‌ها و خط‌های این صفحه برای همه پاک شود؟')) return;
+    clearPage(page);
+    send({ t: 'clear', pg: page });
   });
   $('saveBtn').addEventListener('click', save);
+
+  $('nameInput').value = myName;
+  $('nameInput').addEventListener('input', (e) => {
+    const v = e.target.value.trim().slice(0, 14);
+    if (v) { myName = v; try { localStorage.setItem('sb-name', v); } catch (_) { /* ignore */ } }
+  });
 
   $('shareBtn').addEventListener('click', async () => {
     const url = location.href;
@@ -475,15 +771,63 @@
     location.reload();
   });
 
-  window.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
-      e.preventDefault();
-      undo();
+  // pictures dialog
+  const dlg = $('pagesDlg');
+  let gridBuilt = false;
+  function markPages() {
+    document.querySelectorAll('#pageGrid .card').forEach((el) => el.classList.toggle('active', el.dataset.id === page));
+  }
+  function buildGrid() {
+    const grid = $('pageGrid');
+    for (const p of Pages.list) {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'card';
+      card.dataset.id = p.id;
+      const cv = document.createElement('canvas');
+      cv.width = 320; cv.height = 180;
+      const c = cv.getContext('2d');
+      c.fillStyle = '#fff'; c.fillRect(0, 0, 320, 180);
+      const art = Pages.get(p.id);
+      if (art.canvas) c.drawImage(art.canvas, 0, 0, 320, 180);
+      const label = document.createElement('span');
+      label.textContent = p.name;
+      card.append(cv, label);
+      card.addEventListener('click', () => {
+        setPage(p.id, true);
+        dlg.close();
+        toast('«' + p.name + '» برای همه باز شد');
+      });
+      grid.appendChild(card);
     }
+    gridBuilt = true;
+    markPages();
+  }
+  $('pagesBtn').addEventListener('click', () => {
+    if (!gridBuilt) buildGrid();
+    markPages();
+    dlg.showModal();
   });
+  $('closeDlg').addEventListener('click', () => dlg.close());
+  dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+
+  window.addEventListener('keydown', (e) => {
+    const typing = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA');
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
+    if (e.code === 'Space' && !typing) { spaceDown = true; e.preventDefault(); }
+  });
+  window.addEventListener('keyup', (e) => { if (e.code === 'Space') spaceDown = false; });
 
   window.addEventListener('hashchange', () => location.reload());
 
+  // ------------------------------ boot ------------------------------
+  restore();
+  fit();
+  if (window.matchMedia('(max-width: 720px) and (orientation: portrait)').matches) {
+    setTimeout(() => toast('برای بوم بزرگ‌تر گوشی را افقی بگیر؛ با دو انگشت هم می‌شود زوم کرد', 4500), 1200);
+  }
+  paintArt();
+  redraw();
   if (typeof Peer === 'undefined') {
     setStatus('offline', 'کتابخانهٔ اتصال بارگذاری نشد (اینترنت؟)');
   } else {
